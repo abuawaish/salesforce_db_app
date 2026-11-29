@@ -295,10 +295,9 @@ def on_picklist_change():
     new_picklist = st.session_state.field_analysis_picklist
 
     if new_picklist != current_state["picklist"]:
-        if current_state["object"] != "-- Select an object to analyze --":
-            push_history_state(current_state)
-            st.session_state.future_stack.clear()
-
+        # Picklist inspection is view-only within the same object: it must
+        # not create a navigation-history entry or clear the forward stack.
+        # History is recorded only when switching objects (on_object_change).
         st.session_state.field_analysis_state = {
             "object": current_state["object"],
             "picklist": new_picklist,
