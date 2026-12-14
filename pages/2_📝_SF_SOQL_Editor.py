@@ -2,7 +2,10 @@ import streamlit as st
 import pandas as pd
 import os
 import re
+from collections import Counter
+from hashlib import sha256
 from openai import OpenAI
+from record_operations import DELETE_COL, apply_inline, bulk_plan, read_bulk_csv, submit_bulk
 from soql_results import result_frame
 from soql_autocomplete import prepare_catalog, render_editor, replace_draft
 from permissions import render_access_mode_toggle, require_admin_mode
@@ -40,12 +43,6 @@ with st.sidebar:
 # Session-state caches (shared with Field Analysis page)
 # ------------------------------------------------------------
 prepare_catalog(sf)
-
-# ------------------------------------------------------------
-# Constant for delete checkbox column name
-# ------------------------------------------------------------
-DELETE_COL = "🗑️ Delete?"
-WRITE_EXCLUDED_COLUMNS = {"attributes", DELETE_COL}
 
 # ------------------------------------------------------------
 # Helper functions
@@ -344,78 +341,11 @@ def clear_query_history():
     replace_draft("")
 
 
-def clean_nan_for_salesforce(obj):
-    if isinstance(obj, dict):
-        return {k: clean_nan_for_salesforce(v) for k, v in obj.items()}
-    elif isinstance(obj, list):
-        return [clean_nan_for_salesforce(v) for v in obj]
-    elif pd.isna(obj):
-        return None
-    else:
-        return obj
-
-
 def get_query_fields(selected_fields):
     """
     Always ensure 'Id' is included first in the query field list.
     """
     return ["Id"] + [f for f in selected_fields if f != "Id"]
-
-
-def compute_changes(original_df, edited_df):
-    """
-    Compare originally-loaded data against user-edited data.
-
-    Returns:
-      - rows_to_update: list of (id, payload)
-      - rows_to_insert: list of payload dicts
-    """
-    clean_edited = edited_df.drop(columns=[DELETE_COL], errors="ignore")
-
-    original_lookup = {}
-
-    if "Id" in original_df.columns:
-        for _, orig_row in original_df.iterrows():
-            rid = orig_row.get("Id")
-
-            if pd.notna(rid):
-                orig_clean = orig_row.drop(
-                    labels=["Id", DELETE_COL],
-                    errors="ignore"
-                )
-                original_lookup[rid] = clean_nan_for_salesforce(orig_clean.to_dict())
-
-    rows_to_update = []
-    update_rows = clean_edited[clean_edited["Id"].notna()]
-
-    for _, row in update_rows.iterrows():
-        rid = row["Id"]
-        current = clean_nan_for_salesforce(row.drop("Id").to_dict())
-        original = original_lookup.get(rid, {})
-
-        changed_payload = {
-            field: new_val
-            for field, new_val in current.items()
-            if field not in original or original[field] != new_val
-        }
-
-        if changed_payload:
-            rows_to_update.append((rid, changed_payload))
-
-    rows_to_insert = []
-    insert_rows = clean_edited[clean_edited["Id"].isna()]
-
-    for _, row in insert_rows.iterrows():
-        rec = row.to_dict()
-        rec = clean_nan_for_salesforce(rec)
-        rec.pop("Id", None)
-        rec.pop(DELETE_COL, None)
-
-        # Skip Streamlit's empty dynamic add-row placeholder
-        if any(v not in (None, "") for v in rec.values()):
-            rows_to_insert.append(rec)
-
-    return rows_to_update, rows_to_insert
 
 
 def ensure_default_limit(query: str, default_limit: int = 1000) -> tuple[str, bool]:
@@ -544,38 +474,6 @@ def run_records_query(sf, object_name, selected_fields, where_clause, show_warni
     return df
 
 
-def _is_blank(value):
-    if value is None:
-        return True
-    try:
-        if pd.isna(value):
-            return True
-    except Exception:
-        pass
-    return value == ""
-
-
-def _same_value(old_value, new_value):
-    try:
-        if pd.isna(old_value) and pd.isna(new_value):
-            return True
-    except Exception:
-        pass
-    return old_value == new_value
-
-
-def get_salesforce_writeable_fields(field_metadata):
-    createable_fields = {
-        field["name"] for field in field_metadata
-        if field.get("createable", False)
-    }
-    updateable_fields = {
-        field["name"] for field in field_metadata
-        if field.get("updateable", False)
-    }
-    return createable_fields, updateable_fields
-
-
 def show_temporary_message(message, level="warning"):
     """
     Show a temporary toast message that auto-dismisses.
@@ -591,77 +489,7 @@ def show_temporary_message(message, level="warning"):
         st.toast(message, icon=":material/warning:")
 
 
-def build_insert_payload(row_dict, createable_fields):
-    raw_values = {}
-    for key, value in row_dict.items():
-        if key in WRITE_EXCLUDED_COLUMNS or key == "Id":
-            continue
-        if _is_blank(value):
-            continue
-        raw_values[key] = None if pd.isna(value) else value
-
-    blocked_fields = sorted(
-        field_name
-        for field_name in raw_values
-        if field_name not in createable_fields
-    )
-
-    payload = {
-        field_name: field_value
-        for field_name, field_value in raw_values.items()
-        if field_name in createable_fields
-    }
-
-    return payload, blocked_fields
-
-
-def build_update_payload(original_row, edited_row, updateable_fields):
-    changed_fields = {}
-    for key, new_value in edited_row.items():
-        if key in WRITE_EXCLUDED_COLUMNS or key == "Id":
-            continue
-        old_value = original_row.get(key)
-        if _same_value(old_value, new_value):
-            continue
-        changed_fields[key] = None if pd.isna(new_value) else new_value
-
-    blocked_fields = sorted(
-        field_name
-        for field_name in changed_fields
-        if field_name not in updateable_fields
-    )
-
-    payload = {
-        field_name: field_value
-        for field_name, field_value in changed_fields.items()
-        if field_name in updateable_fields
-    }
-
-    return payload, blocked_fields
-
-
-# ------------------------------------------------------------
-# Bulk CSV helper functions
-# ------------------------------------------------------------
-def normalize_csv_columns(df: pd.DataFrame) -> pd.DataFrame:
-    """
-    Trim spaces around CSV column names and detect duplicate columns.
-    Example: ' Name ' becomes 'Name'.
-    """
-    df = df.copy()
-    df.columns = [str(c).strip() for c in df.columns]
-
-    duplicate_cols = df.columns[df.columns.duplicated()].tolist()
-
-    if duplicate_cols:
-        raise ValueError(
-            f"Duplicate column(s) found in CSV: {', '.join(duplicate_cols)}"
-        )
-
-    return df
-
-
-def validate_bulk_csv_fields(object_name: str, df: pd.DataFrame, operation: str):
+def validate_bulk_csv_fields(object_name: str, df: pd.DataFrame, operation: str, field_metadata):
     """
     Validate uploaded CSV columns based on operation type.
 
@@ -685,7 +513,6 @@ def validate_bulk_csv_fields(object_name: str, df: pd.DataFrame, operation: str)
         errors.append("Uploaded CSV file is empty.")
         return errors, warnings
 
-    field_metadata = get_object_field_metadata(object_name)
     if not field_metadata:
         errors.append(
             f"You don't have permission to describe object '{object_name}', "
@@ -778,140 +605,6 @@ def validate_bulk_csv_fields(object_name: str, df: pd.DataFrame, operation: str)
 
     return errors, warnings
 
-
-def prepare_bulk_records_from_csv(df: pd.DataFrame, operation: str):
-    """
-    Convert uploaded CSV dataframe into Salesforce Bulk API compatible records.
-    """
-    operation = operation.lower()
-    df = normalize_csv_columns(df)
-    records_from_csv = clean_nan_for_salesforce(df.to_dict(orient="records"))
-
-    # Normalize blank-ish values consistently: whitespace-only strings become
-    # None so " " doesn't slip through as a real value.
-    for row in records_from_csv:
-        for field, value in row.items():
-            if isinstance(value, str) and not value.strip():
-                row[field] = None
-
-    records = []
-
-    if operation == "insert":
-        for row in records_from_csv:
-            row.pop("Id", None)
-
-            # Skip fully blank rows
-            if any(v not in (None, "") for v in row.values()):
-                records.append(row)
-
-    elif operation == "update":
-        for row in records_from_csv:
-            rid = row.get("Id")
-
-            if rid in (None, ""):
-                continue
-
-            record = {"Id": rid}
-
-            for field, value in row.items():
-                if field != "Id":
-                    record[field] = value
-
-            records.append(record)
-
-    elif operation == "delete":
-        for row in records_from_csv:
-            rid = row.get("Id")
-
-            if rid not in (None, ""):
-                records.append({"Id": rid})
-
-    return records
-
-
-def chunk_records(records: list, chunk_size: int = 200):
-    """
-    Split records into smaller chunks for bulk processing.
-    This helps show progress after each batch.
-    """
-    for i in range(0, len(records), chunk_size):
-        yield records[i:i + chunk_size]
-
-
-def run_bulk_operation_with_progress(
-    sf,
-    object_name: str,
-    operation: str,
-    records: list,
-    batch_size: int = 200,
-    progress_bar=None,
-    status_placeholder=None
-):
-    """
-    Execute Salesforce Bulk API operation in chunks and update Streamlit progress bar.
-    """
-    bulk_obj = sf.bulk.__getattr__(object_name)
-    operation = operation.lower()
-
-    all_results = []
-    total_records = len(records)
-    processed_records = 0
-
-    chunks = list(chunk_records(records, batch_size))
-    total_batches = len(chunks)
-
-    for batch_index, batch_records in enumerate(chunks, start=1):
-        if status_placeholder:
-            status_placeholder.info(
-                f":material/info: Processing batch {batch_index} of {total_batches} "
-                f"({len(batch_records)} record(s))..."
-            )
-
-        if operation == "insert":
-            batch_results = bulk_obj.insert(batch_records, batch_size=len(batch_records))
-        elif operation == "update":
-            batch_results = bulk_obj.update(batch_records, batch_size=len(batch_records))
-        elif operation == "delete":
-            batch_results = bulk_obj.delete(batch_records, batch_size=len(batch_records))
-        else:
-            raise ValueError("Invalid bulk operation.")
-
-        all_results.extend(batch_results)
-
-        processed_records += len(batch_records)
-        progress_percent = processed_records / total_records
-
-        if progress_bar:
-            progress_bar.progress(progress_percent)
-
-    if status_placeholder:
-        status_placeholder.success(
-            f":material/done_all: Bulk {operation} processing completed for {processed_records} record(s)."
-        )
-
-    return all_results
-
-
-def summarize_bulk_results(results):
-    """
-    Summarize Salesforce Bulk API result response.
-    """
-    success_count = 0
-    failure_count = 0
-    failed_rows = []
-
-    for idx, result in enumerate(results, start=1):
-        if result.get("success") is True:
-            success_count += 1
-        else:
-            failure_count += 1
-            failed_rows.append({
-                "Row Number": idx,
-                "Id": result.get("id"),
-                "Errors": result.get("errors")
-            })
-
-    return success_count, failure_count, failed_rows
 
 init_soql_history()
 
@@ -1159,7 +852,7 @@ if load_btn:
                 st.session_state["selected_fields"] = selected_fields
                 st.session_state["edit_filter"] = clean_filter
                 st.session_state["editor_version"] += 1
-                st.session_state["original_fetched_df"] = edit_df.copy(deep=True)
+                st.session_state.pop("inline_report", None)
                 if "Id" in edit_df.columns:
                     st.session_state["original_rows_by_id"] = (
                         edit_df.set_index("Id").to_dict("index")
@@ -1177,322 +870,140 @@ if load_btn:
 
 # --- Display the Record Editor ---
 if "edit_df" in st.session_state:
-    st.write(
-        "**Editable Data** – modify inline, add rows, or check the "
-        "'Delete?' box to remove records."
-    )
+    state = st.session_state
+    target = state["edit_target"]
+    version = state["editor_version"]
+    metadata = get_object_field_metadata(target)
+    display_columns = ["Id", *state["selected_fields"], DELETE_COL]
 
-    display_columns = ["Id"] + st.session_state.get("selected_fields", []) + [DELETE_COL]
+    read_only = [
+        name for name in display_columns
+        if name != DELETE_COL
+        and not any(
+            metadata.get(name, {}).get(p)
+            for p in ("createable", "updateable")
+        )
+    ]
+
+    st.write(f"**Editable data for {target}** – edit cells, add rows, or mark saved records for deletion.")
+
+    if report := state.get("inline_report"):
+        counts, problems, unknown = report
+        labels = {
+            "insert": "inserted",
+            "update": "updated",
+            "delete": "deleted",
+        }
+
+        if counts:
+            st.success(
+                ":material/done_all: "
+                + ", ".join(
+                    f"{n} {labels[op]}" for op, n in counts.items()
+                )
+                + " successfully!"
+            )
+        elif not problems:
+            st.info(":material/info: No eligible rows or changes to submit.")
+
+        if problems:
+            st.subheader(":material/error: Problems")
+            st.dataframe(
+                pd.DataFrame(problems),
+                width="stretch",
+                hide_index=True
+            )
+
+        if unknown:
+            st.warning(":material/warning: A write has an unknown outcome. Verify it in Salesforce before reloading records.")
+
+    locked = bool(state.get("inline_report") and state["inline_report"][2])
 
     edited_df = st.data_editor(
-        st.session_state["edit_df"],
+        state["edit_df"],
         num_rows="dynamic",
-        key=f"record_editor_{st.session_state['editor_version']}",
+        key=f"record_editor_{version}",
         width="stretch",
         column_order=display_columns,
+        disabled=read_only,
         column_config={
             "Id": st.column_config.TextColumn(
                 "Id",
-                help="Record ID (read-only). Leave blank on a new row to insert a record.",
                 disabled=True,
-                width="medium",
+                width="medium"
             ),
             DELETE_COL: st.column_config.CheckboxColumn(
                 "Mark to Delete",
-                help="Check this box and click 'Delete Checked Rows'",
-                default=False,
-            )
-        }
+                default=False
+            ),
+        },
     )
 
     col1, col2 = st.columns(2)
 
     with col1:
-        if st.button(":material/save: Save Changes (Insert/Update)"):
-            try:
-                target_obj = st.session_state.get("edit_target")
-
-                if not target_obj:
-                    st.error("No object loaded for editing.")
-
-                elif "Id" not in edited_df.columns:
-                    st.error(
-                        ":material/error: Internal error: 'Id' column missing from editor data. "
-                        "Please reload the records."
-                    )
-
-                else:
-                    _, is_insert = compute_changes(
-                        st.session_state["edit_df"],
-                        edited_df
-                    )
-
-                    # Check if there were completely blank rows ignored
-                    blank_mask = (
-                        edited_df["Id"].isna() &
-                        edited_df.drop(columns=["Id", DELETE_COL], errors="ignore")
-                            .apply(lambda row: all(pd.isna(v) or v == "" for v in row), axis=1)
-                    )
-                    if (is_insert and blank_mask.any()):
-                        st.info(
-                            ":material/info: Blank rows were ignored. Only rows with at least one "
-                            "non‑empty field are inserted."
-                        )
-
-                    # --- Prepare metadata and writable field sets ---------------------------
-                    field_metadata = get_object_field_metadata(target_obj)
-                    createable_fields, updateable_fields = get_salesforce_writeable_fields(
-                        field_metadata.values()
-                    )
-                    original_rows_by_id = st.session_state.get("original_rows_by_id", {})
-                    # -----------------------------------------------------------------------
-
-                    # --- Build update payloads (only changed writable fields) ---------------
-                    rows_to_update = []
-                    update_rows = edited_df[edited_df["Id"].notna()]
-                    for _, row in update_rows.iterrows():
-                        row_dict = row.to_dict()
-                        record_id = row_dict.get("Id")
-                        if not record_id:
-                            continue
-                        original_row = original_rows_by_id.get(record_id, {})
-                        payload, blocked_fields = build_update_payload(
-                            original_row=original_row,
-                            edited_row=row_dict,
-                            updateable_fields=updateable_fields,
-                        )
-                        if blocked_fields:
-                            show_temporary_message(
-                                "Salesforce does not allow updating read-only/"
-                                "system-generated field(s): " + ", ".join(blocked_fields),
-                                level="warning",
-                            )
-                        if payload:
-                            rows_to_update.append((record_id, payload))
-                    # -----------------------------------------------------------------------
-
-                    # --- Build insert payloads (only createable fields) -------------------
-                    rows_to_insert = []
-                    insert_rows = edited_df[edited_df["Id"].isna()]
-                    for _, row in insert_rows.iterrows():
-                        row_dict = row.to_dict()
-                        row_dict.pop("Id", None)
-                        row_dict.pop(DELETE_COL, None)
-                        if all(v in (None, "") for v in row_dict.values()):
-                            continue
-                        payload, blocked_fields = build_insert_payload(
-                            row_dict=row_dict,
-                            createable_fields=createable_fields,
-                        )
-                        if blocked_fields:
-                            show_temporary_message(
-                                "Salesforce skipped read-only/system field(s) during insert: "
-                                + ", ".join(blocked_fields),
-                                level="warning",
-                            )
-                        if payload:
-                            rows_to_insert.append(payload)
-                    # -----------------------------------------------------------------------
-
-                    if not rows_to_update and not rows_to_insert:
-                        st.info(":material/info: No changes detected — nothing to save.")
-
-                    else:
-                        update_success = 0
-                        update_failures = []
-
-                        insert_success = 0
-                        insert_failures = []
-
-                        with st.spinner("Saving inline changes..."):
-                            for rid, payload in rows_to_update:
-                                try:
-                                    sf.__getattr__(target_obj).update(rid, payload)
-                                    update_success += 1
-                                except Exception as e:
-                                    update_failures.append({
-                                        "Id": rid,
-                                        "Payload": payload,
-                                        "Error": format_salesforce_error(e)
-                                    })
-
-                            for rec in rows_to_insert:
-                                try:
-                                    sf.__getattr__(target_obj).create(rec)
-                                    insert_success += 1
-                                except Exception as e:
-                                    insert_failures.append({
-                                        "Record": rec,
-                                        "Error": format_salesforce_error(e)
-                                    })
-
-                        parts = []
-
-                        if update_success:
-                            parts.append(f"{update_success} updated")
-
-                        if insert_success:
-                            parts.append(f"{insert_success} inserted")
-
-                        if parts:
-                            st.success(":material/done_all: " + ", ".join(parts) + " successfully!")
-
-                        total_failures = len(update_failures) + len(insert_failures)
-
-                        if total_failures:
-                            show_temporary_message(
-                                f"{total_failures} record(s) failed during save.", level="error"
-                            )
-
-                            if update_failures:
-                                st.subheader(":material/error: Update Failures")
-                                st.dataframe(
-                                    pd.DataFrame(update_failures), width="stretch"
-                                )
-
-                            if insert_failures:
-                                st.subheader(":material/error: Insert Failures")
-                                st.dataframe(
-                                    pd.DataFrame(insert_failures), width="stretch"
-                                )
-
-                        # Refresh table only if everything succeeded
-                        if total_failures == 0:
-                            clean_filter = st.session_state.get("edit_filter", "")
-                            selected_fields = st.session_state.get("selected_fields", [])
-
-                            new_df = run_records_query(
-                                sf,
-                                target_obj,
-                                selected_fields,
-                                clean_filter,
-                                show_warning=False,
-                            )
-
-                            st.session_state["edit_df"] = new_df
-                            st.session_state["editor_version"] += 1
-                            if "Id" in new_df.columns:
-                                st.session_state["original_rows_by_id"] = (
-                                    new_df.set_index("Id").to_dict("index")
-                                )
-                            else:
-                                st.session_state["original_rows_by_id"] = {}
-                            st.rerun()
-                        else:
-                            st.warning(
-                                ":material/warning: Please review the errors above and correct the data. "
-                                "The table has not been refreshed."
-                            )
-
-            except Exception as e:
-                show_error("DML error", e)
-
-    with col2:
-        delete_confirm = st.checkbox(
-            "I confirm deletion of checked inline rows",
-            key="inline_delete_confirm"
+        save = st.button(
+            ":material/save: Save Changes (Insert/Update)",
+            disabled=locked or not metadata
         )
 
-        if st.button(":material/delete: Delete Checked Rows", disabled=not delete_confirm):
+    with col2:
+        confirm = st.checkbox(
+            "I confirm deletion of checked inline rows",
+            key=f"inline_delete_confirm_{version}"
+        )
+        delete = st.button(
+            ":material/delete: Delete Checked Rows",
+            disabled=locked or not confirm
+        )
+
+    if save or delete:
+        draft = edited_df.reset_index(drop=True).copy()
+        draft["Id"] = draft["Id"].astype(object)
+        originals = state["original_rows_by_id"]
+
+        # If a rerun interrupts a write, retain the draft and require reconciliation.
+        state["edit_df"] = draft
+        state["editor_version"] += 1
+        state["inline_report"] = {}, [], True
+
+        with st.spinner("Saving inline changes..." if save else "Deleting checked records..."):
+            counts, problems, unknown = apply_inline(
+                sf.__getattr__(target),
+                draft,
+                originals,
+                metadata,
+                "save" if save else "delete",
+                format_salesforce_error,
+            )
+
+        # Commit confirmed writes before any optional reload. A failed reload must
+        # never turn a successful insert back into a new draft.
+        state["edit_df"] = draft.reset_index(drop=True)
+
+        if (
+            save
+            and counts
+            and not problems
+            and not draft[DELETE_COL].fillna(False).any()
+        ):
             try:
-                target_obj = st.session_state.get("edit_target")
+                fresh = run_records_query(
+                    sf,
+                    target,
+                    state["selected_fields"],
+                    state["edit_filter"],
+                    show_warning=False
+                )
+                state["original_rows_by_id"] = fresh.set_index("Id").to_dict("index")
+                state["edit_df"] = fresh
+            except Exception as exc:
+                problems.append({
+                    "Message": "Saved, but reload failed: " + format_salesforce_error(exc)
+                })
 
-                if not target_obj:
-                    st.error("No object loaded for editing.")
-
-                elif "Id" not in edited_df.columns:
-                    st.error(
-                        ":material/error: Internal error: 'Id' column missing from editor data. "
-                        "Please reload the records."
-                    )
-
-                else:
-                    if DELETE_COL not in edited_df.columns:
-                        edited_df[DELETE_COL] = False
-
-                    delete_mask = edited_df[DELETE_COL].fillna(False).astype(bool)
-                    rows_marked_for_delete = edited_df.loc[delete_mask].copy()
-                    delete_ids = rows_marked_for_delete["Id"].dropna().tolist()
-
-                    if not rows_marked_for_delete.empty:
-                        st.caption(
-                            f"{len(rows_marked_for_delete)} row(s) currently marked for deletion."
-                        )
-
-                    if not delete_ids:
-                        if rows_marked_for_delete.empty:
-                            st.info(
-                                f":material/info: No rows are currently marked for deletion. "
-                                f"Tick the '{DELETE_COL}' checkbox for the row(s) "
-                                f"you want to delete, then click delete again."
-                            )
-                        else:
-                            st.warning(
-                                ":material/warning: Checked rows for deletion have no Salesforce ID. "
-                                "Only existing records can be deleted; new/unsaved "
-                                "rows will be ignored."
-                            )
-
-                    else:
-                        delete_success = 0
-                        delete_failures = []
-
-                        with st.spinner("Deleting checked records..."):
-                            for rid in delete_ids:
-                                try:
-                                    sf.__getattr__(target_obj).delete(rid)
-                                    delete_success += 1
-                                except Exception as e:
-                                    delete_failures.append({
-                                        "Id": rid,
-                                        "Error": format_salesforce_error(e)
-                                    })
-
-                        if delete_success:
-                            st.success(
-                                f":material/done_all: Successfully deleted {delete_success} record(s)."
-                            )
-
-                        if delete_failures:
-                            st.error(
-                                f":material/error: {len(delete_failures)} record(s) failed during delete."
-                            )
-                            st.dataframe(
-                                pd.DataFrame(delete_failures),
-                                width="stretch"
-                            )
-
-                        # Refresh table only if everything succeeded
-                        if not delete_failures:
-                            clean_filter = st.session_state.get("edit_filter", "")
-                            selected_fields = st.session_state.get("selected_fields", [])
-
-                            new_df = run_records_query(
-                                sf,
-                                target_obj,
-                                selected_fields,
-                                clean_filter,
-                                show_warning=False,
-                            )
-
-                            st.session_state["edit_df"] = new_df
-                            st.session_state["editor_version"] += 1
-                            if "Id" in new_df.columns:
-                                st.session_state["original_rows_by_id"] = (
-                                    new_df.set_index("Id").to_dict("index")
-                                )
-                            else:
-                                st.session_state["original_rows_by_id"] = {}
-                            st.rerun()
-                        else:
-                            st.warning(
-                                ":material/warning: Some deletions failed. Please review the errors above. "
-                                "The table has not been refreshed."
-                            )
-
-            except Exception as e:
-                show_error("Delete failed", e)
-
+        state["inline_report"] = counts, problems, unknown
+        st.rerun()
 
 st.divider()
 
@@ -1524,156 +1035,173 @@ uploaded_csv = st.file_uploader(
     key=f"bulk_csv_uploader_{bulk_object}_{bulk_operation}"
 )
 
-if uploaded_csv is not None:
-    try:
-        if bulk_object == "Select an object...":
-            show_temporary_message("Please select a valid object for bulk operation.", level="error")
+# --- Bulk upload handling ---
+def render_bulk_upload(upload, object_name, operation):
+    content = upload.getvalue()
+    frame = read_bulk_csv(content)
 
-        else:
-            bulk_df = pd.read_csv(uploaded_csv, encoding="utf-8-sig")
-            bulk_df = normalize_csv_columns(bulk_df)
+    st.subheader("👀 CSV Preview")
+    st.dataframe(
+        frame,
+        width="stretch",
+        height=min(max(38 + 35 * len(frame), 120), 650)
+    )
 
-            st.subheader("👀 CSV Preview")
+    fields = get_object_field_metadata(object_name)
+    errors, warnings = validate_bulk_csv_fields(
+        object_name,
+        frame,
+        operation,
+        fields
+    )
 
-            ROW_PX = 35
-            HEADER_PX = 38
-            dynamic_height = max(HEADER_PX + ROW_PX * len(bulk_df), 120)
-            dynamic_height = min(dynamic_height, 650)
+    for warning in warnings:
+        st.warning(":material/warning: " + warning)
 
-            st.dataframe(bulk_df, width="stretch", height=dynamic_height)
-            st.caption(
-                f"Previewing {len(bulk_df)} row(s) and "
-                f"{len(bulk_df.columns)} column(s)."
-            )
+    if errors:
+        for message in errors:
+            st.error(":material/error: " + message)
+        return
 
-            # Uses session-state cache — no extra API call if object was already described
-            validation_errors, validation_warnings = validate_bulk_csv_fields(
-                bulk_object,
-                bulk_df,
-                bulk_operation
-            )
+    clear_blanks = operation == "update" and st.checkbox(
+        "Clear Salesforce values for empty CSV cells",
+        value=False,
+        help="By default, an empty update cell leaves the existing field value unchanged.",
+    )
 
-            for warning in validation_warnings:
-                st.warning(":material/warning: " + warning)
+    payloads, invalid = bulk_plan(frame, operation, fields, clear_blanks)
+    digest = sha256(content).hexdigest()
+    run_key = (object_name, operation, digest, clear_blanks)
 
-            if validation_errors:
-                for err in validation_errors:
-                    st.error(":material/error: " + err)
+    runs = st.session_state.setdefault("bulk_runs", {})
+    run = runs.setdefault(
+        run_key,
+        {"rows": {}, "attempt": 0, "error": None}
+    )
+    outcomes = run["rows"]
 
-            else:
-                bulk_records = prepare_bulk_records_from_csv(
-                    bulk_df,
-                    bulk_operation
+    eligible = [
+        line for line in payloads
+        if outcomes.get(line, {}).get("status") in (None, "Failed")
+    ]
+
+    if invalid:
+        st.warning(f":material/warning: {len(invalid)} CSV row(s) excluded during validation.")
+
+    st.info(f":material/info: {len(eligible)} of {len(frame)} CSV row(s) eligible for {operation} on {object_name}.")
+
+    if eligible:
+        token = f"{object_name}_{operation}_{digest}_{clear_blanks}_{run['attempt']}"
+
+        confirmed = st.checkbox(
+            f"I confirm bulk {operation} on {object_name} for this file",
+            key=f"bulk_confirm_{token}"
+        )
+
+        label = (
+            ":material/rocket_launch: Retry failed / submit pending rows"
+            if outcomes
+            else f":material/rocket_launch: Proceed Bulk {operation.title()}"
+        )
+
+        if st.button(
+            label,
+            disabled=not confirmed,
+            key=f"bulk_submit_{token}"
+        ):
+            run["attempt"] += 1
+            bar = st.progress(0)
+
+            with st.spinner(f"Running bulk {operation}..."):
+                run["error"] = submit_bulk(
+                    sf.bulk.__getattr__(object_name),
+                    operation,
+                    payloads,
+                    outcomes,
+                    bar.progress
                 )
 
-                if not bulk_records:
-                    st.warning(":material/warning: No valid records found in uploaded CSV.")
+            st.rerun()
 
-                else:
-                    st.info(
-                        f":material/info: Ready to perform bulk {bulk_operation.lower()} "
-                        f"for {len(bulk_records)} record(s) on {bulk_object}."
-                    )
+    if run["error"]:
+        st.error(f":material/error: Batch interrupted: {run['error']}")
 
-                    if bulk_operation == "Insert":
-                        st.caption(
-                            "Criteria: Id field is not required for bulk insertion. "
-                            "Salesforce will auto-populate Id."
-                        )
+    if not outcomes and not invalid:
+        return
 
-                    elif bulk_operation == "Update":
-                        st.caption(
-                            "Criteria: Id and at least one update field are "
-                            "required for bulk updation."
-                        )
+    statuses = {
+        line: outcomes.get(line, {}).get("status", "Pending")
+        for line in frame.index
+    }
+    statuses.update({line: "Skipped" for line in invalid})
+    counts = Counter(statuses.values())
 
-                    elif bulk_operation == "Delete":
-                        st.caption(
-                            "Criteria: Only Id field is required for bulk deletion."
-                        )
+    st.subheader("📊 Bulk Operation Summary")
+    st.write(
+        " · ".join(
+            f"{name}: {counts[name]}"
+            for name in ("Succeeded", "Failed", "Skipped", "Unknown", "Pending")
+        )
+    )
 
-                    confirm_bulk = st.checkbox(
-                        f"I confirm bulk {bulk_operation.lower()} operation on {bulk_object}",
-                        key=f"confirm_bulk_{bulk_object}_{bulk_operation}"
-                    )
+    if counts["Unknown"]:
+        st.warning(":material/warning: Verify rows with an unknown outcome in Salesforce before resubmitting them.")
 
-                    proceed_bulk = st.button(
-                        f":material/rocket_launch: Proceed Bulk {bulk_operation}",
-                        disabled=not confirm_bulk,
-                        key=f"proceed_bulk_{bulk_object}_{bulk_operation}"
-                    )
+    # Keep input columns unmodified in the correction file, even when a valid field
+    # name collides with a report heading.
+    report = pd.DataFrame([
+        {
+            "CSV line": line,
+            "Status": status,
+            "Salesforce ID": (
+                outcomes.get(line, {}).get("Id")
+                or (frame.at[line, "Id"] if "Id" in frame else None)
+            ),
+            "Details": invalid.get(line) or outcomes.get(line, {}).get("error", ""),
+        }
+        for line, status in statuses.items()
+    ])
 
-                    if proceed_bulk:
-                        try:
-                            progress_bar = st.progress(0)
-                            status_placeholder = st.empty()
+    st.dataframe(report, hide_index=True, width="stretch")
 
-                            with st.spinner(
-                                f"Running bulk {bulk_operation.lower()}..."
-                            ):
-                                results = run_bulk_operation_with_progress(
-                                    sf=sf,
-                                    object_name=bulk_object,
-                                    operation=bulk_operation,
-                                    records=bulk_records,
-                                    batch_size=200,
-                                    progress_bar=progress_bar,
-                                    status_placeholder=status_placeholder
-                                )
+    st.download_button(
+        ":material/download_2: Download row outcomes",
+        report.to_csv(index=False),
+        f"bulk_{operation}_{object_name}_outcomes.csv",
+        "text/csv"
+    )
 
-                            progress_bar.progress(1.0)
+    retry_lines = [
+        line for line, status in statuses.items()
+        if status in ("Failed", "Skipped")
+    ]
 
-                            success_count, failure_count, failed_rows = (
-                                summarize_bulk_results(results)
-                            )
+    if retry_lines:
+        st.download_button(
+            ":material/download_2: Download failed and skipped source rows",
+            frame.loc[retry_lines].to_csv(index=False),
+            f"bulk_{operation}_{object_name}_corrections.csv",
+            "text/csv"
+        )
 
-                            st.subheader("📊 Bulk Operation Summary")
+    if counts["Succeeded"] == len(frame):
+        st.success(":material/celebration: All records processed successfully.")
 
-                            st.write(f"**Object:** {bulk_object}")
-                            st.write(f"**Operation:** {bulk_operation}")
-                            st.write(f"**Total records submitted:** {len(bulk_records)}")
-                            st.write(f"**Successful records:** {success_count}")
-                            st.write(f"**Failed records:** {failure_count}")
+        if st.button(
+            ":material/restart_alt: Start a new run for this same file",
+            help="Requires a fresh confirmation. Repeating an insert creates new records."
+        ):
+            run["rows"] = {}
+            run["attempt"] += 1
+            run["error"] = None
+            st.rerun()
 
-                            if success_count:
-                                show_temporary_message(
-                                    f"Bulk {bulk_operation.lower()} completed: {success_count} record(s) succeeded.", level="success" 
-                                )
 
-                            if failure_count:
-                                show_temporary_message(
-                                    f"Bulk {bulk_operation.lower()} completed with {failure_count} failed record(s).", level="error"
-                                )
-
-                                failed_df = pd.DataFrame(failed_rows)
-
-                                st.subheader(":material/error: Failed Records")
-
-                                ROW_PX = 35
-                                HEADER_PX = 38
-                                dynamic_height = max(HEADER_PX + ROW_PX * len(failed_df), 120)
-                                dynamic_height = min(dynamic_height, 650)
-
-                                st.dataframe(failed_df, width="stretch", height=dynamic_height)
-
-                                failed_csv = failed_df.to_csv(index=False)
-
-                                st.download_button(
-                                    label=":material/download_2: Download Failed Records",
-                                    data=failed_csv,
-                                    file_name=(
-                                        f"failed_bulk_"
-                                        f"{bulk_operation.lower()}_"
-                                        f"{bulk_object}.csv"
-                                    ),
-                                    mime="text/csv"
-                                )
-
-                            if failure_count == 0:
-                                st.success(":material/celebration: All records processed successfully.")
-
-                        except Exception as e:
-                            show_error(f"Bulk {bulk_operation} failed", e)
-
-    except Exception as e:
-        show_error("CSV processing failed", e)
+if uploaded_csv is not None:
+    if bulk_object == "Select an object...":
+        st.info(":material/info: Select an object for the bulk operation.")
+    else:
+        try:
+            render_bulk_upload(uploaded_csv, bulk_object, bulk_operation.lower())
+        except Exception as exc:
+            show_error("CSV processing failed", exc)

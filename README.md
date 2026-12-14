@@ -58,18 +58,21 @@ Also on the `SF SOQL Editor` page:
 
 - Select a Salesforce object and choose fields to display.
 - Load records using an optional `WHERE` clause.
-- Edit returned records directly in a spreadsheet-like editor.
+- Edit returned records directly in a spreadsheet-like editor; read-only columns are disabled in the grid.
 - Insert new rows, update modified rows, and delete checked rows.
-- Automatically detect real changes to avoid unnecessary updates.
+- Only fields you actually changed are sent on update — unchanged rows are skipped, so there are no unnecessary writes.
+- A row whose changed field is not writeable is skipped whole and reported in a problems table, instead of silently saving the rest of the row.
+- Inserted record Ids are written back into the draft before reload, so a failed reload cannot create duplicates; if a write's outcome is unknown, Save/Delete stay locked until you reload.
 
 ### 4. Bulkification
 
 Also on the `SF SOQL Editor` page:
 
-- Perform bulk record operations in the SOQL editor using Salesforce-compliant batch logic.
-- Select multiple records and apply insert, update, or delete actions together.
-- Reduce API round trips and improve throughput for large data changes.
-- View bulk operation progress and error feedback directly in the app.
+- Upload a CSV to insert, update, or delete many records at once, using Salesforce-compliant batch logic.
+- CSV parsing is strict and exact: cell text is preserved as typed (leading zeros and values like `NA` are never mangled), duplicate or blank headers are rejected, and rows with the wrong number of cells are reported with their physical CSV line number.
+- Values are converted to their field types (booleans, integers, decimals) before submit; a bad value skips only that row, with the reason shown, instead of failing the whole file.
+- Blank cells on update leave the existing Salesforce value unchanged; tick **"Clear Salesforce values for empty CSV cells"** if you want blanks to clear fields instead.
+- Every row gets its own outcome (Succeeded / Failed / Skipped / Unknown) with downloadable outcome and corrections CSVs. Retry resubmits only failed or pending rows — succeeded rows are never re-inserted — and rows from an interrupted batch are marked "Unknown — verify before retrying".
 
 ### 5. Field Analysis
 
@@ -206,6 +209,7 @@ The project is organized around a main app entry point, a small set of shared ut
 - `pages/2_📝_SF_SOQL_Editor.py` - SOQL editor for running queries, viewing results, and managing records inline.
 - `soql_autocomplete/` - Custom editor component for Section 1 of the SOQL Editor: scope-aware SOQL suggestions (objects, fields, relationships, subqueries) with object metadata loaded on demand and cached per connection.
 - `soql_results.py` - Builds the Section 1 results table: columns in SELECT-list order, relationship flattening (including multi-level parents and child subqueries), and aggregate/GROUP BY column naming.
+- `record_operations.py` - Write backend for Sections 2 and 3 of the SOQL Editor: strict CSV parsing with exact cell text, typed bulk values with per-row validation and outcomes, retry-only-failed logic, and inline-editor permission checks with an unknown-outcome lock.
 - `pages/3_📊_Field_Analysis.py` - Metadata explorer for analyzing fields, relationships, picklists, and field type distributions.
 - `pages/4_📦_Object_Manager.py` - Object and field management experience for creating, editing, and configuring custom metadata.
 - `pages/5_👤_Session_Info.py` - Session diagnostics page showing the active connection details and org information.
