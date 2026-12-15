@@ -42,9 +42,15 @@ def bulk_value(text, field_type):
             raise ValueError("expected true, false, 1 or 0")
         return values[key]
     if field_type in {"int", "long"}:
-        return int(text)
+        try:
+            return int(text)
+        except ValueError:
+            raise ValueError("expected a whole number") from None
     if field_type in {"double", "currency", "percent"}:
-        number = Decimal(text)
+        try:
+            number = Decimal(text)
+        except InvalidOperation:
+            raise ValueError("expected a number") from None
         if not number.is_finite():
             raise ValueError("expected a finite number")
         # The JSON encoder used by the Bulk client accepts int/float, not Decimal.

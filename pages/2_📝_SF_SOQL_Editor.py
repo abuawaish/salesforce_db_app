@@ -1184,9 +1184,10 @@ def render_bulk_upload(upload, object_name, operation):
             "text/csv"
         )
 
-    if counts["Succeeded"] == len(frame):
-        st.success(":material/celebration: All records processed successfully.")
-
+    # A settled run (nothing left to submit) can be started again for the
+    # same file, e.g. after deleting the records it created. Rows with an
+    # unknown outcome must be verified first, so they block a new run.
+    if outcomes and not eligible and not counts["Unknown"]:
         if st.button(
             ":material/restart_alt: Start a new run for this same file",
             help="Requires a fresh confirmation. Repeating an insert creates new records."
@@ -1196,6 +1197,8 @@ def render_bulk_upload(upload, object_name, operation):
             run["error"] = None
             st.rerun()
 
+    if counts["Succeeded"] == len(frame):
+        st.success(":material/celebration: All records processed successfully.")
 
 if uploaded_csv is not None:
     if bulk_object == "Select an object...":
