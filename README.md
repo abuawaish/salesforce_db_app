@@ -1,6 +1,8 @@
 # Salesforce Query Studio
 
-![SF Query Studio logo](assets/sf-query-studio-logo-final.png)
+<!-- markdownlint-disable MD033 -->
+<p align="center"><img src="assets/sf-query-studio-logo-final.png" width="320" alt="SF Query Studio logo"></p>
+<!-- markdownlint-enable MD033 -->
 
 A Streamlit-based Salesforce toolkit for running SOQL queries, exploring object metadata, and managing records directly from your browser.
 
