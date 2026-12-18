@@ -55,11 +55,6 @@ sf = st.session_state["sf"]
 if "fa_describe_cache" not in st.session_state:
     st.session_state["fa_describe_cache"] = {}
 
-# Global object list is not pre‑fetched – will be loaded lazily
-# We just ensure the key exists (it may be missing initially).
-if "fa_all_objects" not in st.session_state:
-    st.session_state["fa_all_objects"] = None  # placeholder; will be populated on demand
-
 # ------------------------------------------------------------
 # Constants
 # ------------------------------------------------------------
@@ -99,19 +94,41 @@ API_NAME_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
 # ------------------------------------------------------------
 # Notification helpers (auto‑dismiss via toast)
 # ------------------------------------------------------------
+def expire_schema(*, object_list=False):
+    """Expire this session's describe data, including related objects and SOQL suggestions."""
+    for key in ("fa_describe_cache", "fa_validation_rules_cache", "_soql_completion_catalog", "_om_field_baseline"):
+        st.session_state.pop(key, None)
+    if object_list:
+        st.session_state.pop("fa_all_objects", None)
+        st.session_state.pop("sf_chat_objects", None)
+
+
+def schema_changed(*, object_list=False):
+    expire_schema(object_list=object_list)
+    st.session_state["_om_refresh_after_write"] = True
+
+
+def _notify(msg, icon):
+    if st.session_state.get("_om_refresh_after_write"):
+        st.session_state.setdefault("_om_write_notices", []).append((msg, icon))
+    else:
+        st.toast(msg, icon=icon)
+
+
 def notify_success(msg: str) -> None:
-    st.toast(msg, icon=":material/task_alt:")
+    _notify(msg, ":material/task_alt:")
 
 
 def notify_error(msg: str) -> None:
-    st.toast(msg, icon=":material/error:")
+    _notify(msg, ":material/error:")
+
 
 def notify_warning(msg: str) -> None:
-    st.toast(msg, icon=":material/warning:")
+    _notify(msg, ":material/warning:")
 
 
 def notify_info(msg: str) -> None:
-    st.toast(msg, icon=":material/info:")
+    _notify(msg, ":material/info:")
 
 
 # ------------------------------------------------------------
@@ -287,7 +304,7 @@ def get_object_fields(object_name: str) -> List[Dict[str, Any]]:
     # 2. Enrich / backfill with Metadata API custom fields
     #    (REST describe can lag behind Metadata API creation)
     try:
-        rest_custom_names = {f.get("name") for f in fields if f.get("name", "").endswith("__c")}
+        by_name = {field["name"]: i for i, field in enumerate(fields)}
         obj_meta = sf.mdapi.CustomObject.read(object_name)
         md_fields = getattr(obj_meta, "fields", None)
 
@@ -297,12 +314,20 @@ def get_object_fields(object_name: str) -> List[Dict[str, Any]]:
 
             for md_field in md_fields:
                 full_name = getattr(md_field, "fullName", "")
-                if full_name and full_name.endswith("__c") and full_name not in rest_custom_names:
+                if full_name in by_name:
+                    # Keep admin-only metadata out of the REST cache shared with query pages.
+                    fields[by_name[full_name]] = {
+                        **fields[by_name[full_name]],
+                        "description": getattr(md_field, "description", None),
+                    }
+                elif full_name and full_name.endswith("__c"):
                     fields.append(
                         {
                             "name": full_name,
                             "label": getattr(md_field, "label", full_name),
                             "type": getattr(md_field, "type", "Unknown"),
+                            "description": getattr(md_field, "description", None),
+                            "inlineHelpText": getattr(md_field, "inlineHelpText", None),
                             "nillable": not getattr(md_field, "required", False),
                             "unique": getattr(md_field, "unique", False),
                             "custom": True,
@@ -615,6 +640,7 @@ def assign_fls_to_profiles(
                     fieldPermissions=field_perms,
                 )
                 mdapi.Profile.update(partial_profile)
+                schema_changed()
                 last_error = ""
                 break
             except Exception as exc:
@@ -671,22 +697,18 @@ def grant_object_level_security(
                 merged_view_all = view_all_records
                 merged_modify_all = modify_all_records
 
-                try:
-                    existing = mdapi.Profile.read(fullname)
-                    for op in (getattr(existing, "objectPermissions", None) or []):
-                        if getattr(op, "object", None) == object_api_name:
-                            merged_read = bool(getattr(op, "allowRead", False) or allow_read)
-                            merged_create = bool(getattr(op, "allowCreate", False) or allow_create)
-                            merged_edit = bool(getattr(op, "allowEdit", False) or allow_edit)
-                            merged_delete = bool(getattr(op, "allowDelete", False) or allow_delete)
-                            merged_view_all = bool(getattr(op, "viewAllRecords", False) or view_all_records)
-                            merged_modify_all = bool(getattr(op, "modifyAllRecords", False) or modify_all_records)
-                            break
-                except Exception:
-                    # If the inspect-only read fails, fall back to granting
-                    # exactly what was requested rather than blocking the
-                    # whole operation on a read problem.
-                    pass
+                existing = mdapi.Profile.read(fullname)
+                if not getattr(existing, "fullName", None):
+                    raise ValueError(f"Could not verify existing permissions for {fullname}.")
+                for op in (getattr(existing, "objectPermissions", None) or []):
+                    if getattr(op, "object", None) == object_api_name:
+                        merged_read = bool(getattr(op, "allowRead", False) or allow_read)
+                        merged_create = bool(getattr(op, "allowCreate", False) or allow_create)
+                        merged_edit = bool(getattr(op, "allowEdit", False) or allow_edit)
+                        merged_delete = bool(getattr(op, "allowDelete", False) or allow_delete)
+                        merged_view_all = bool(getattr(op, "viewAllRecords", False) or view_all_records)
+                        merged_modify_all = bool(getattr(op, "modifyAllRecords", False) or modify_all_records)
+                        break
 
                 partial_profile = mdapi.Profile(
                     fullName=fullname,
@@ -703,6 +725,7 @@ def grant_object_level_security(
                     ],
                 )
                 mdapi.Profile.update(partial_profile)
+                schema_changed(object_list=True)
                 last_error = ""
                 break
             except Exception as exc:
@@ -768,6 +791,7 @@ def create_custom_object(
     )
 
     mdapi.CustomObject.create(custom_object)
+    schema_changed(object_list=True)
 
     created_fields: List[str] = []
     failed_fields: List[Tuple[str, str]] = []
@@ -789,23 +813,19 @@ def create_custom_object(
 def update_custom_field(
     object_name: str,
     field_name: str,
-    new_label: str,
-    new_description: str,
-    new_help_text: str,
+    changes: Dict[str, str],
 ) -> None:
     mdapi = sf.mdapi
-    full_name = f"{object_name}.{field_name}"
-
-    existing_field = mdapi.CustomField.read(full_name)
-    existing_field.label = new_label
-    existing_field.description = new_description
-    existing_field.inlineHelpText = new_help_text
-
+    existing_field = mdapi.CustomField.read(f"{object_name}.{field_name}")
+    for key, value in changes.items():
+        setattr(existing_field, key, value)
     mdapi.CustomField.update(existing_field)
+    schema_changed()
 
 
 def delete_custom_field(object_name: str, field_name: str) -> None:
     sf.mdapi.CustomField.delete(f"{object_name}.{field_name}")
+    schema_changed()
 
 
 def read_custom_object_metadata(object_name: str) -> Any:
@@ -828,10 +848,12 @@ def update_custom_object_metadata(
     obj_meta.sharingModel = new_sharing_model
     obj_meta.deploymentStatus = new_deployment_status
     mdapi.CustomObject.update(obj_meta)
+    schema_changed(object_list=True)
 
 
 def delete_custom_object(object_name: str) -> None:
     sf.mdapi.CustomObject.delete(object_name)
+    schema_changed(object_list=True)
 
 
 def fetch_custom_objects_via_list_metadata() -> List[Any]:
@@ -843,6 +865,9 @@ def fetch_custom_objects_via_list_metadata() -> List[Any]:
 # ------------------------------------------------------------
 # Page UI
 # ------------------------------------------------------------
+for message, icon in st.session_state.pop("_om_write_notices", []):
+    st.toast(message, icon=icon)
+
 st.title("📦 Salesforce Object Manager")
 st.caption("Create custom objects, manage custom fields, and perform metadata operations safely.")
 
@@ -850,15 +875,13 @@ st.caption("Create custom objects, manage custom fields, and perform metadata op
 btn_spacer, btn_col1, btn_col2 = st.columns([4, 1, 1])
 with btn_col1:
     if st.button(":material/sync: Refresh Data", width="content", type="secondary"):
-        st.cache_data.clear()
-        st.session_state.pop("fa_describe_cache", None)
-        st.session_state.pop("fa_all_objects", None)
+        expire_schema(object_list=True)
+        st.session_state.pop("fa_profiles", None)
         st.rerun()
 with btn_col2:
     if st.button(":material/delete: Clear Cache", width="content", type="secondary"):
-        st.cache_data.clear()
-        st.session_state.pop("fa_describe_cache", None)
-        st.session_state.pop("fa_all_objects", None)
+        expire_schema(object_list=True)
+        st.session_state.pop("fa_profiles", None)
         st.toast("Cache cleared! Data will refresh on next load.", icon=":material/task_alt:")
 
 # Tabs
@@ -1140,24 +1163,24 @@ with tabs[0]:
             # FLS is applied only to fields that actually succeeded above —
             # this is the core fix: a failed field no longer causes FLS to
             # be skipped entirely for the fields that DID get created.
-            if created_fields and selected_profiles_tab1:
-                if grant_object_access_tab1:
-                    obj_failures = grant_object_level_security(
-                        object_api_name=object_api_name,
-                        profile_labels=selected_profiles_tab1,
+            if grant_object_access_tab1 and selected_profiles_tab1:
+                obj_failures = grant_object_level_security(
+                    object_api_name=object_api_name,
+                    profile_labels=selected_profiles_tab1,
+                )
+                if obj_failures:
+                    notify_warning(
+                        f"Object-level access grant failed:\n\n"
+                        f"{_format_grant_failures(obj_failures)}\n\n"
+                        f"Grant access manually in Setup if needed."
                     )
-                    if obj_failures:
-                        notify_warning(
-                            f"Object-level access grant failed:\n\n"
-                            f"{_format_grant_failures(obj_failures)}\n\n"
-                            f"Grant access manually in Setup if needed."
-                        )
-                    else:
-                        notify_success(
-                            f"Object-level access granted on `{object_api_name}` to "
-                            f"{len(selected_profiles_tab1)} Profile(s)."
-                        )
+                else:
+                    notify_success(
+                        f"Object-level access granted on `{object_api_name}` to "
+                        f"{len(selected_profiles_tab1)} Profile(s)."
+                    )
 
+            if created_fields and selected_profiles_tab1:
                 fls_failures = assign_fls_to_profiles(
                     object_api_name=object_api_name,
                     field_api_names=created_fields,
@@ -1176,24 +1199,6 @@ with tabs[0]:
                         f"FLS applied to {len(created_fields)} field(s) for "
                         f"{len(selected_profiles_tab1)} Profile(s)."
                     )
-
-            # Sync: add new object to the shared global list
-            if "fa_all_objects" not in st.session_state or st.session_state["fa_all_objects"] is None:
-                st.session_state["fa_all_objects"] = []
-
-            if object_api_name not in st.session_state["fa_all_objects"]:
-                st.session_state["fa_all_objects"].append(object_api_name)
-                st.session_state["fa_all_objects"].sort()
-
-            # Warm the describe cache for the new object
-            try:
-                if "fa_describe_cache" not in st.session_state:
-                    st.session_state["fa_describe_cache"] = {}
-                st.session_state["fa_describe_cache"][object_api_name] = (
-                    getattr(sf, object_api_name).describe()
-                )
-            except Exception:
-                pass
 
         except Exception as exc:
             notify_error(f"Failed to create object: {exc}")
@@ -1260,7 +1265,7 @@ with tabs[1]:
                         field_names,
                         index=None,
                         placeholder="Choose a custom field...",
-                        key="selected_custom_field",
+                        key=f"selected_custom_field_{selected_obj}",
                     )
 
                     if selected_field_name:
@@ -1278,19 +1283,28 @@ with tabs[1]:
                                 "Changing field type is intentionally not exposed because Salesforce often restricts it."
                             )
 
-                            with st.form("modify_field_form", clear_on_submit=False):
+                            field_target = f"{selected_obj}.{selected_field_name}"
+                            # Compare submissions with what the user actually saw when the form opened.
+                            baseline = st.session_state.get("_om_field_baseline")
+                            if not baseline or baseline[0] != field_target:
+                                initial = {key: selected_field_meta.get(key) or "" for key in
+                                           ("label", "description", "inlineHelpText")}
+                                baseline = (field_target, initial)
+                                st.session_state["_om_field_baseline"] = baseline
+                            initial = baseline[1]
+                            with st.form(f"modify_field_form_{field_target}", clear_on_submit=False):
                                 new_label = st.text_input(
                                     "Field Label",
-                                    value=selected_field_meta.get("label", ""),
+                                    value=initial["label"],
                                 )
                                 new_description = st.text_area(
                                     "Description",
-                                    value=selected_field_meta.get("description", "") or "",
+                                    value=initial["description"],
                                     help="Stored as the field's description metadata.",
                                 )
                                 new_help_text = st.text_area(
                                     "Inline Help Text",
-                                    value=selected_field_meta.get("inlineHelpText", "") or "",
+                                    value=initial["inlineHelpText"],
                                     help="Shown as a tooltip next to the field in the UI.",
                                 )
 
@@ -1308,43 +1322,47 @@ with tabs[1]:
                                             "Set Field-Level Security for Profile(s)",
                                             options=modify_available_profiles,
                                             max_selections=MAX_PROFILES_PER_GRANT,
-                                            key="modify_field_profiles",
+                                            key=f"modify_field_profiles_{field_target}",
                                         )
                                     else:
                                         modify_selected_profiles = []
                                         st.caption("No Profiles found in this org.")
                                 with modify_fls_cols[1]:
                                     modify_is_visible = st.checkbox(
-                                        "Visible", value=True, key="modify_field_visible"
+                                        "Visible", value=True, key=f"modify_field_visible_{field_target}"
                                     )
                                 with modify_fls_cols[2]:
                                     modify_is_read_only = st.checkbox(
-                                        "Read-Only", value=False, key="modify_field_readonly"
+                                        "Read-Only", value=False, key=f"modify_field_readonly_{field_target}"
                                     )
 
                                 st.markdown("<br>", unsafe_allow_html=True)
-                                delete_field_flag = st.checkbox("Delete this field")
+                                delete_field_flag = st.checkbox("Delete this field", key=f"delete_field_{field_target}")
                                 apply_field_changes = st.form_submit_button(":material/wand_stars: Apply Changes", width="content")
 
                                 if apply_field_changes:
                                     try:
                                         if delete_field_flag:
                                             delete_custom_field(selected_obj, selected_field_name)
-                                            st.session_state["fa_describe_cache"].pop(selected_obj, None)
                                             notify_success(f"Field `{selected_field_name}` deleted successfully.")
                                         else:
                                             if not new_label.strip():
                                                 raise ValueError("Field Label cannot be empty.")
 
-                                            update_custom_field(
-                                                object_name=selected_obj,
-                                                field_name=selected_field_name,
-                                                new_label=new_label.strip(),
-                                                new_description=new_description.strip(),
-                                                new_help_text=new_help_text.strip(),
-                                            )
-                                            st.session_state["fa_describe_cache"].pop(selected_obj, None)
-                                            notify_success(f"Field `{selected_field_name}` updated successfully.")
+                                            values = {
+                                                "label": new_label.strip(),
+                                                "description": new_description,
+                                                "inlineHelpText": new_help_text,
+                                            }
+                                            changes = {
+                                                key: value for key, value in values.items()
+                                                if value != initial[key]
+                                            }
+                                            if changes:
+                                                update_custom_field(selected_obj, selected_field_name, changes)
+                                                notify_success(f"Field `{selected_field_name}` updated successfully.")
+                                            elif not modify_selected_profiles:
+                                                notify_info("No field changes to save.")
 
                                             if modify_selected_profiles:
                                                 modify_fls_failures = assign_fls_to_profiles(
@@ -1565,7 +1583,7 @@ with tabs[1]:
                         field_metadata = build_custom_field_metadata(mdapi, selected_obj, field_spec)
                         mdapi.CustomField.create(field_metadata)
 
-                        st.session_state["fa_describe_cache"].pop(selected_obj, None)
+                        schema_changed()
                         notify_success(f"Custom field `{api_name}` created successfully on `{selected_obj}`.")
 
                         selected_profiles = st.session_state.get("new_field_fls", [])
@@ -1665,7 +1683,7 @@ with tabs[2]:
                     with st.spinner("Loading current metadata..."):
                         current_meta = read_custom_object_metadata(custom_obj_selected)
 
-                    with st.form("update_custom_object_form", clear_on_submit=False):
+                    with st.form(f"update_custom_object_form_{custom_obj_selected}", clear_on_submit=False):
                         new_label = st.text_input(
                             "Object Label",
                             value=getattr(current_meta, "label", custom_obj_selected.replace(CUSTOM_SUFFIX, "")),
@@ -1678,14 +1696,16 @@ with tabs[2]:
                             "Description",
                             value=getattr(current_meta, "description", "") or "",
                         )
-                        _SHARING_MODEL_OPTIONS = ["Read", "ReadWrite", "ReadWriteTransfer", "FullAccess", "ControlledByParent"]
+                        _SHARING_MODEL_OPTIONS = ["Private", "Read", "ReadWrite", "ReadWriteTransfer", "FullAccess", "ControlledByParent"]
                         _current_sharing = getattr(current_meta, "sharingModel", "ReadWrite")
+                        if _current_sharing and _current_sharing not in _SHARING_MODEL_OPTIONS:
+                            _SHARING_MODEL_OPTIONS.append(_current_sharing)
                         new_sharing = st.selectbox(
                             "Sharing Model",
                             _SHARING_MODEL_OPTIONS,
                             # Preserve the object's actual sharing model instead of
                             # collapsing every non-ReadWrite value down to "Read".
-                            index=_SHARING_MODEL_OPTIONS.index(_current_sharing) if _current_sharing in _SHARING_MODEL_OPTIONS else 1,
+                            index=_SHARING_MODEL_OPTIONS.index(_current_sharing or "ReadWrite"),
                         )
                         new_deployment = st.selectbox(
                             "Deployment Status",
@@ -1726,9 +1746,6 @@ with tabs[2]:
                             raise ValueError("Confirmation text does not match the selected object API name.")
 
                         delete_custom_object(custom_obj_selected)
-                        st.session_state["fa_describe_cache"].pop(custom_obj_selected, None)
-                        if "fa_all_objects" in st.session_state and custom_obj_selected in st.session_state["fa_all_objects"]:
-                            st.session_state["fa_all_objects"].remove(custom_obj_selected)
                         notify_success(f"Object `{custom_obj_selected}` deleted successfully.")
                     except Exception as exc:
                         notify_error(f"Failed to delete object: {exc}")
@@ -1752,3 +1769,6 @@ with tabs[2]:
                         notify_error(f"Failed to describe object: {exc}")
 
     st.markdown("</div>", unsafe_allow_html=True)
+
+if st.session_state.pop("_om_refresh_after_write", False):
+    st.rerun()
