@@ -1458,6 +1458,7 @@ with tabs[1]:
                         st.number_input(
                             "Length",
                             min_value=1,
+                            max_value=default_length,
                             value=default_length,
                             key="new_field_length",
                         )
