@@ -76,6 +76,15 @@ FIELD_TYPE_OPTIONS: Dict[str, Dict[str, Any]] = {
 
 FIELD_TYPE_LABELS = list(FIELD_TYPE_OPTIONS.keys())
 
+# Sharing models a custom object supports. ControlledByParent is only
+# valid for a master-detail child object, so it is not offered at
+# creation; the Modify form adds it back for existing objects.
+SHARING_MODEL_OPTIONS = [
+    "Private",
+    "Read",
+    "ReadWrite",
+]
+
 # ------------------------------------------------------------
 # FLS / Object-permission grant limits
 # ------------------------------------------------------------
@@ -755,6 +764,7 @@ def create_custom_object(
     plural_label: str,
     description: str,
     field_specs: List[Dict[str, Any]],
+    sharing_model: str = "ReadWrite",
 ) -> Dict[str, Any]:
     """
     Creates the object, then creates each field ONE AT A TIME — not as a
@@ -782,7 +792,7 @@ def create_custom_object(
         pluralLabel=plural_label,
         description=description or "",
         deploymentStatus="Deployed",
-        sharingModel="ReadWrite",
+        sharingModel=sharing_model,
         nameField=mdapi.CustomField(
             label="Name",
             type="Text",
@@ -914,6 +924,17 @@ with tabs[0]:
             help="Only letters, numbers, and underscores. __c is auto-appended if missing.",
             key="create_obj_api",
         )
+        sharing_model = st.selectbox(
+            "Sharing Model",
+            SHARING_MODEL_OPTIONS,
+            index=SHARING_MODEL_OPTIONS.index("ReadWrite"),
+            help=(
+                "Org-wide default sharing for this object. "
+                "Private is the most restrictive; ReadWrite lets every "
+                "user with object access view and edit all records."
+            ),
+            key="create_sharing_model",
+        )
 
     with col2:
         plural_label = st.text_input(
@@ -988,6 +1009,7 @@ with tabs[0]:
                 st.number_input(
                     "Length",
                     min_value=1,
+                    max_value=default_length,
                     value=default_length,
                     key=f"create_field_length_{row_id}",
                 )
@@ -1136,6 +1158,7 @@ with tabs[0]:
                 plural_label=plural_label.strip(),
                 description=description.strip(),
                 field_specs=field_specs,
+                sharing_model=sharing_model,
             )
             created_fields = result["created_fields"]
             failed_fields = result["failed_fields"]
@@ -1696,7 +1719,7 @@ with tabs[2]:
                             "Description",
                             value=getattr(current_meta, "description", "") or "",
                         )
-                        _SHARING_MODEL_OPTIONS = ["Private", "Read", "ReadWrite", "ReadWriteTransfer", "FullAccess", "ControlledByParent"]
+                        _SHARING_MODEL_OPTIONS = SHARING_MODEL_OPTIONS + ["ControlledByParent"]
                         _current_sharing = getattr(current_meta, "sharingModel", "ReadWrite")
                         if _current_sharing and _current_sharing not in _SHARING_MODEL_OPTIONS:
                             _SHARING_MODEL_OPTIONS.append(_current_sharing)
