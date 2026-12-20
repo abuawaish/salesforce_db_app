@@ -678,10 +678,23 @@ class ToolingDeployError(Exception):
     rejected the code — retrying through another deploy path would fail
     identically, so callers must not fall back in that case."""
 
-    def __init__(self, rows: list[dict], *, compile_failure: bool = False, allow_fallback: bool = False):
+    def __init__(
+        self,
+        rows: list[dict],
+        *,
+        compile_failure: bool = False,
+        allow_fallback: bool = False,
+        no_detail: bool = False,
+    ):
         self.allow_fallback = allow_fallback
         self.rows = rows
         self.compile_failure = compile_failure
+        # True when Salesforce failed the request but returned no
+        # diagnostic detail at all. The caller may retry through the
+        # Metadata API, whose component failures always carry the
+        # relevant problem (the same detail a brand-new component
+        # create returns synchronously).
+        self.no_detail = no_detail
         super().__init__(rows[0]["message"] if rows else "Deploy failed.")
 
 
@@ -718,6 +731,125 @@ def _parse_compiler_errors(raw) -> list[dict]:
             }
         )
     return rows
+
+
+def _deploy_detail_rows(items) -> list[dict]:
+    """Rows from DeployDetails componentFailures / allComponentMessages
+    entries (DeployMessage dicts: fileName, lineNumber, columnNumber,
+    problem, problemType, success)."""
+    rows = []
+    seen = set()
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        problem = (
+            item.get("problem")
+            or item.get("Problem")
+            or item.get("message")
+            or item.get("Message")
+        )
+        if not problem:
+            continue
+        problem_type = str(
+            item.get("problemType") or item.get("ProblemType") or ""
+        )
+        if problem_type.lower() == "warning":
+            continue
+        if item.get("success") is True and not problem_type:
+            continue
+        file_name = (
+            item.get("fileName")
+            or item.get("FileName")
+            or item.get("fullName")
+            or item.get("FullName")
+            or ""
+        )
+        message = str(problem)
+        if file_name and str(file_name) not in message:
+            message = f"{file_name}: {message}"
+        line = _num(
+            item.get("lineNumber")
+            or item.get("LineNumber")
+            or item.get("line")
+            or item.get("Line")
+        )
+        column = _num(
+            item.get("columnNumber")
+            or item.get("ColumnNumber")
+            or item.get("column")
+            or item.get("Column")
+        )
+        key = (message, line, column)
+        if key in seen:
+            continue
+        seen.add(key)
+        rows.append(
+            {
+                "message": message,
+                "line": line,
+                "column": column,
+            }
+        )
+    return rows
+
+
+def _parse_deploy_details(raw) -> list[dict]:
+    """ContainerAsyncRequest.DeployDetails — where the compile detail
+    lives since API 31.0 (it replaced the CompilerErrors JSON field,
+    which is why reading CompilerErrors alone returns nothing on
+    modern API versions).
+
+    The REST response carries it as a dict:
+    {"componentFailures": [{fileName, lineNumber, columnNumber,
+    problem, ...}], "allComponentMessages": [...]}. A JSON string and
+    the SOAP XML form are accepted too, so the shape Salesforce
+    chooses never hides the error again.
+    """
+    if not raw:
+        return []
+    if isinstance(raw, str):
+        text = raw.strip()
+        if text.startswith("{") or text.startswith("["):
+            try:
+                raw = json.loads(text)
+            except ValueError:
+                return []
+        elif text.startswith("<"):
+            return _parse_deploy_details_xml(text)
+        else:
+            return []
+    if isinstance(raw, list):
+        return _deploy_detail_rows(raw)
+    if not isinstance(raw, dict):
+        return []
+    rows = _deploy_detail_rows(raw.get("componentFailures"))
+    if not rows:
+        rows = _deploy_detail_rows(raw.get("allComponentMessages"))
+    return rows
+
+
+def _parse_deploy_details_xml(text: str) -> list[dict]:
+    """SOAP form of DeployDetails: <componentFailures> elements with
+    fileName / lineNumber / columnNumber / problem children."""
+    try:
+        import xml.etree.ElementTree as ET
+
+        root = ET.fromstring(text)
+    except Exception:
+        return []
+    items = []
+    for node in root.iter():
+        if node.tag.rsplit("}", 1)[-1] not in (
+            "componentFailures",
+            "allComponentMessages",
+        ):
+            continue
+        item = {}
+        for child in node:
+            item[child.tag.rsplit("}", 1)[-1]] = (child.text or "").strip()
+        if item:
+            items.append(item)
+    return _deploy_detail_rows(items)
 
 
 _CONTAINER_DONE_STATES = {"Completed"}
@@ -832,13 +964,28 @@ def _tooling_state(sf, request_id):
     if state in _CONTAINER_DONE_STATES:
         return None
     if state in _CONTAINER_FAIL_STATES:
-        rows = _parse_compiler_errors(status.get("CompilerErrors"))
-        from_compiler = bool(rows)
-        if not rows and status.get("ErrorMsg"):
-            rows = [{
-                "message": status["ErrorMsg"],
-                "line": None, "column": None,
-            }]
+        def diagnostics(record):
+            # DeployDetails first: since API 31.0 it replaced the
+            # CompilerErrors JSON field, so on modern API versions
+            # the relevant problem (file, line, column) lives there
+            # and CompilerErrors comes back empty — the exact blank
+            # error existing classes/triggers used to show, while a
+            # brand-new component create returned the detail
+            # synchronously.
+            rows = _parse_deploy_details(record.get("DeployDetails"))
+            if rows:
+                return rows, True
+            rows = _parse_compiler_errors(record.get("CompilerErrors"))
+            if rows:
+                return rows, True
+            if record.get("ErrorMsg"):
+                return [{
+                    "message": record["ErrorMsg"],
+                    "line": None, "column": None,
+                }], False
+            return [], False
+
+        rows, from_compiler = diagnostics(status)
         if not rows:
             # The sobject GET sometimes returns the request with
             # its diagnostic fields empty; re-read them via SOQL,
@@ -847,33 +994,31 @@ def _tooling_state(sf, request_id):
                 q = sf.toolingexecute(
                     "query/",
                     params={"q": (
-                        "SELECT State, ErrorMsg, CompilerErrors "
+                        "SELECT State, ErrorMsg, CompilerErrors, "
+                        "DeployDetails "
                         "FROM ContainerAsyncRequest "
                         f"WHERE Id = '{request_id}'"
                     )},
                 )
                 recs = (q or {}).get("records") or []
                 if recs:
-                    rows = _parse_compiler_errors(recs[0].get("CompilerErrors"))
-                    from_compiler = bool(rows)
-                    if not rows and recs[0].get("ErrorMsg"):
-                        rows = [{
-                            "message": recs[0]["ErrorMsg"],
-                            "line": None, "column": None,
-                        }]
+                    rows, from_compiler = diagnostics(recs[0])
             except Exception:
                 pass
         if rows:
             # Keep terminal diagnostics attached to the accepted request.
             raise ToolingDeployError(rows, compile_failure=from_compiler)
-        raise ToolingDeployError([{
-            "message": (
-                f"Apex compilation {state.lower()}, but Salesforce "
-                f"returned no error detail for the request "
-                f"(ContainerAsyncRequest {request_id})."
-            ),
-            "line": None, "column": None,
-        }])
+        raise ToolingDeployError(
+            [{
+                "message": (
+                    f"Apex compilation {state.lower()}, but Salesforce "
+                    f"returned no error detail for the request "
+                    f"(ContainerAsyncRequest {request_id})."
+                ),
+                "line": None, "column": None,
+            }],
+            no_detail=True,
+        )
     return state or "Pending"
 
 
@@ -1099,9 +1244,13 @@ def deploy_apex_body(sf, class_id: str, body: str, *,
     Update an existing Apex class or trigger. Primary path: the Tooling
     container flow. If Salesforce rejects that *machinery* (e.g. the
     cross-reference error some orgs return for the working-copy step),
-    fall back to a Metadata API deployment of the single component. A
-    genuine compile error is re-raised at once — no path deploys
-    uncompilable code.
+    fall back to a Metadata API deployment of the single component.
+    The same fallback runs when the container request fails with no
+    diagnostic detail at all: the Metadata API component failures
+    carry the relevant problem, exactly like the synchronous error a
+    brand-new component create returns — and if the code was fine,
+    that deploy simply succeeds. A genuine compile error with detail
+    is re-raised at once — no path deploys uncompilable code.
 
     Returns which path deployed: "tooling" or "metadata".
     """
@@ -1116,8 +1265,9 @@ def deploy_apex_body(sf, class_id: str, body: str, *,
                                timeout_s=timeout_s, poll_s=poll_s)
         return "tooling"
     except ToolingDeployError as exc:
-        if not exc.allow_fallback:
+        if not exc.allow_fallback and not exc.no_detail:
             raise
+        no_detail = exc.no_detail
         container_rows = exc.rows
     version = str(api_version or getattr(sf, "sf_version", "") or "59.0")
     try:
@@ -1128,26 +1278,43 @@ def deploy_apex_body(sf, class_id: str, body: str, *,
     except DeploymentPending:
         raise
     except ToolingDeployError as md_exc:
-        rows = (
-            [{"message": "Tooling container deploy was rejected:",
-              "line": None, "column": None}]
-            + container_rows
-            + [{"message": "Metadata API deploy also failed:",
-                "line": None, "column": None}]
-            + md_exc.rows
-        )
+        if no_detail:
+            # The container failure carried no detail, so it adds
+            # nothing relevant — show the Metadata API problem in
+            # the same shape a failed create shows.
+            rows = (
+                [{"message": f"Updating {metadata_type} was rejected:",
+                  "line": None, "column": None}]
+                + md_exc.rows
+            )
+        else:
+            rows = (
+                [{"message": "Tooling container deploy was rejected:",
+                  "line": None, "column": None}]
+                + container_rows
+                + [{"message": "Metadata API deploy also failed:",
+                    "line": None, "column": None}]
+                + md_exc.rows
+            )
         raise ToolingDeployError(
             rows, compile_failure=md_exc.compile_failure
         ) from md_exc
     except Exception as exc:
-        rows = (
-            [{"message": "Tooling container deploy was rejected:",
-              "line": None, "column": None}]
-            + container_rows
-            + [{"message": "Metadata API deploy also failed:",
-                "line": None, "column": None}]
-            + parse_deploy_error(exc)
-        )
+        if no_detail:
+            rows = (
+                [{"message": f"Updating {metadata_type} was rejected:",
+                  "line": None, "column": None}]
+                + parse_deploy_error(exc)
+            )
+        else:
+            rows = (
+                [{"message": "Tooling container deploy was rejected:",
+                  "line": None, "column": None}]
+                + container_rows
+                + [{"message": "Metadata API deploy also failed:",
+                    "line": None, "column": None}]
+                + parse_deploy_error(exc)
+            )
         raise ToolingDeployError(rows) from exc
 
 
@@ -1317,6 +1484,9 @@ def parse_deploy_error(exc: Exception) -> list[dict]:
             or item.get("problem")
             or str(item)
         )
+        file_name = item.get("fileName") or item.get("FileName") or ""
+        if file_name and str(file_name) not in str(message):
+            message = f"{file_name}: {message}"
         line = item.get("line") or item.get("lineNumber")
         column = item.get("column") or item.get("columnNumber")
         translated, ref = translate_platform_message(str(message))
@@ -1335,12 +1505,24 @@ def parse_deploy_error(exc: Exception) -> list[dict]:
             row["ref"] = ref
         return row
 
+    if isinstance(content, str):
+        # Some failures carry the error list as a JSON string rather
+        # than a parsed list; unwrap it so the relevant problem is
+        # shown instead of the raw payload.
+        try:
+            content = json.loads(content)
+        except ValueError:
+            content = None
     if isinstance(content, list):
         for item in content:
             if isinstance(item, dict):
                 rows.append(_row(item))
     elif isinstance(content, dict):
-        rows.append(_row(content))
+        failures = content.get("componentFailures")
+        if isinstance(failures, list) and failures:
+            rows.extend(_deploy_detail_rows(failures))
+        else:
+            rows.append(_row(content))
     if not rows:
         rows.append(_row({"message": str(exc)}))
     return rows
@@ -1467,25 +1649,46 @@ def deploy_entry(sf, entry: dict) -> dict:
         raise RuntimeError(
             "Bundle has not been created yet — deploy the bundle first."
         )
-    if entry.get("is_new") or entry.get("org_deleted"):
-        # A deleted resource is recreated the same way as a new one, as
-        # long as its bundle still exists.
-        result = sf.toolingexecute(
-            "sobjects/LightningComponentResource",
-            method="POST",
-            data={
-                "LightningComponentBundleId": entry["bundle_id"],
-                "FilePath": f"{entry['bundle']}/{entry['file_name']}",
-                "Format": entry.get("format") or format_for_file(entry["file_name"]),
-                "Source": entry["current"],
-            },
+    creating = bool(entry.get("is_new") or entry.get("org_deleted"))
+    try:
+        if creating:
+            # A deleted resource is recreated the same way as a new
+            # one, as long as its bundle still exists.
+            result = sf.toolingexecute(
+                "sobjects/LightningComponentResource",
+                method="POST",
+                data={
+                    "LightningComponentBundleId": entry["bundle_id"],
+                    "FilePath": f"{entry['bundle']}/{entry['file_name']}",
+                    "Format": entry.get("format") or format_for_file(entry["file_name"]),
+                    "Source": entry["current"],
+                },
+            )
+            return {"id": (result or {}).get("id"), "last_modified": ""}
+        sf.toolingexecute(
+            f"sobjects/LightningComponentResource/{entry['id']}",
+            method="PATCH",
+            data={"Source": entry["current"]},
         )
-        return {"id": (result or {}).get("id"), "last_modified": ""}
-    sf.toolingexecute(
-        f"sobjects/LightningComponentResource/{entry['id']}",
-        method="PATCH",
-        data={"Source": entry["current"]},
-    )
+    except ToolingDeployError:
+        raise
+    except Exception as exc:
+        # Same detailed shape as a failed Apex create/update: label
+        # the step and prefix the platform's message with the file,
+        # so an existing LWC file shows the relevant problem exactly
+        # like a newly created one does.
+        where = f"lwc/{entry['bundle']}/{entry['file_name']}: "
+        detail = []
+        for r in parse_deploy_error(exc):
+            r2 = dict(r)
+            if not r2["message"].startswith(where):
+                r2["message"] = where + r2["message"]
+            detail.append(r2)
+        verb = "Creating" if creating else "Updating"
+        rows = ([{"message": f"{verb} LightningComponentResource was rejected:",
+                   "line": None, "column": None}]
+                + detail)
+        raise ToolingDeployError(rows) from exc
     return {"id": entry["id"], "last_modified": ""}
 
 
