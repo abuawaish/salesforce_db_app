@@ -3,6 +3,8 @@ import os
 import re
 import time
 
+from chatbot_query import prepare_chat_query
+
 import streamlit as st
 from openai import (
     APIConnectionError,
@@ -51,9 +53,6 @@ MAX_OBJECTS_IN_RESULT = 250    # object names per list_salesforce_objects call
 MAX_FIELDS_IN_RESULT = 250     # fields per describe_salesforce_object call
 MAX_PICKLIST_VALUES = 20       # picklist values reported per field
 MAX_TOOL_PAYLOAD_CHARS = 12000 # hard budget for a single tool result sent to the model
-
-# Read-only clauses that take record locks or write "last viewed" data — never needed here.
-FORBIDDEN_SOQL_CLAUSES = re.compile(r"\bFOR\s+(UPDATE|VIEW|REFERENCE)\b", re.IGNORECASE)
 
 # Salesforce API names: Account, Widget__c, etc.
 OBJECT_NAME_PATTERN = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
@@ -365,11 +364,12 @@ def _object_names() -> list[str]:
     by Field Analysis / SOQL Editor / Object Manager holds *every* object (those
     pages need non-queryable ones too) and Object Manager seeds it with None.
     """
-    if not st.session_state.get("sf_chat_objects"):
+    if st.session_state.get("sf_chat_objects") is None:
         st.session_state["sf_chat_objects"] = sorted(
             obj["name"]
             for obj in (sf.describe().get("sobjects") or [])
-            if obj.get("queryable", True) and obj.get("name")
+            if obj.get("queryable") and obj.get("name") and obj.get("accessible", True)
+            and not obj.get("deprecatedAndHidden")
         )
     return st.session_state["sf_chat_objects"]
 
@@ -391,12 +391,14 @@ def _describe_object(object_name: str, field_name_contains: str = "") -> dict:
     object_name = (object_name or "").strip()
     if not OBJECT_NAME_PATTERN.fullmatch(object_name):
         raise ValueError("Object names must be Salesforce API names, e.g. Account or Widget__c.")
-    if object_name not in set(_object_names()):
+    canonical = next((n for n in _object_names() if n.casefold() == object_name.casefold()), None)
+    if canonical is None:
         raise ValueError(
             f"{object_name!r} is not a queryable object in this org. "
             "Use list_salesforce_objects to find the right API name."
         )
 
+    object_name = canonical
     # The raw describe payload is shared with the other pages — same shape, same key.
     cache = st.session_state.setdefault("fa_describe_cache", {})
     if object_name not in cache:
@@ -405,7 +407,9 @@ def _describe_object(object_name: str, field_name_contains: str = "") -> dict:
 
     needle = (field_name_contains or "").strip().lower()
     fields = []
-    for field in describe.get("fields", []):
+    visible_fields = [f for f in describe.get("fields", [])
+                      if f.get("accessible", True) and not f.get("deprecatedAndHidden")]
+    for field in visible_fields:
         name = field.get("name") or ""
         label = field.get("label") or ""
         if needle and needle not in name.lower() and needle not in label.lower():
@@ -438,7 +442,7 @@ def _describe_object(object_name: str, field_name_contains: str = "") -> dict:
         "queryable": describe.get("queryable"),
         "custom": describe.get("custom"),
         "field_filter": needle or None,
-        "total_fields": len(describe.get("fields", [])),
+        "total_fields": len(visible_fields),
         "matched_fields": len(fields),
         "fields": fields[:MAX_FIELDS_IN_RESULT],
         "fields_truncated": len(fields) > MAX_FIELDS_IN_RESULT,
@@ -449,7 +453,7 @@ def _describe_object(object_name: str, field_name_contains: str = "") -> dict:
                 "relationshipName": relationship.get("relationshipName"),
             }
             for relationship in describe.get("childRelationships", [])
-            if relationship.get("relationshipName")
+            if relationship.get("relationshipName") and not relationship.get("deprecatedAndHidden")
         ][:MAX_FIELDS_IN_RESULT],
     }
 
@@ -468,42 +472,21 @@ def _strip_attributes(value):
 
 
 def _run_soql(query: str) -> dict:
-    normalized = " ".join((query or "").strip().split()).rstrip(";").strip()
-    if not normalized:
-        raise ValueError("A SOQL query is required.")
-    if ";" in normalized:
-        raise ValueError("Only one SOQL statement can be run at a time.")
-    if not re.match(r"^SELECT\b", normalized, re.IGNORECASE):
-        raise ValueError("Only read-only SELECT queries are allowed.")
-    if FORBIDDEN_SOQL_CLAUSES.search(normalized):
-        raise ValueError("FOR UPDATE / FOR VIEW / FOR REFERENCE clauses are not allowed here.")
-
-    # Unbounded queries are the real hazard: query_all() would page through every
-    # matching record in the org before anything is shown. Cap the row count up
-    # front and read a single batch instead.
-    is_aggregate = bool(re.search(r"\bCOUNT\s*\(|\bGROUP\s+BY\b", normalized, re.IGNORECASE))
-    limit_applied = False
-    if not is_aggregate and not re.search(r"\bLIMIT\s+\d+", normalized, re.IGNORECASE):
-        offset = re.search(r"\bOFFSET\s+\d+", normalized, re.IGNORECASE)
-        if offset:
-            # SOQL requires LIMIT before OFFSET.
-            normalized = (
-                f"{normalized[: offset.start()].rstrip()} "
-                f"LIMIT {DEFAULT_SOQL_LIMIT} {normalized[offset.start():]}"
-            )
-        else:
-            normalized = f"{normalized} LIMIT {DEFAULT_SOQL_LIMIT}"
-        limit_applied = True
-
-    result = sf.query(normalized)
-    records = [_strip_attributes(record) for record in (result.get("records") or [])]
-    kept = records[:MAX_RECORDS_STORED]
+    normalized, limit_applied, count_only = prepare_chat_query(query, DEFAULT_SOQL_LIMIT)
+    try:
+        result = sf.query(normalized)
+    except Exception as error:
+        return {"query": normalized, "error": _clean_salesforce_error(error)}
+    records = result.get("records") or []
+    kept = [_strip_attributes(record) for record in records[:MAX_RECORDS_STORED]]
     evidence = {
         "query": normalized,
         "total_size": result.get("totalSize", len(records)),
+        "count_only": count_only,
         "returned": len(records),
         "records": kept,
         "records_capped": len(records) > len(kept),
+        "more_pages": result.get("done") is False,
         "limit_applied": limit_applied,
     }
     if limit_applied:
@@ -621,8 +604,7 @@ def _model_payload(name: str, result: dict) -> dict:
     payload["records_shown_to_you"] = len(payload["records"])
     if len(records) > MAX_RECORDS_FOR_MODEL:
         payload["record_note"] = (
-            f"Only the first {MAX_RECORDS_FOR_MODEL} of {len(records)} records are included. "
-            "Tell the user the sample was truncated."
+            "The records are a sample. Use records_shown_to_you for the number supplied."
         )
     return payload
 
@@ -639,20 +621,53 @@ def _serialize_for_model(payload: dict) -> str:
         while isinstance(items, list) and items and len(text) > MAX_TOOL_PAYLOAD_CHARS:
             items = items[: len(items) // 2]
             trimmed[key] = items
+            if key == "records":
+                trimmed["records_shown_to_you"] = len(items)
             trimmed["truncated_for_model"] = True
             text = json.dumps(trimmed, default=str)
         if len(text) <= MAX_TOOL_PAYLOAD_CHARS:
             return text
 
+    if "error" in payload:
+        return json.dumps({"error": str(payload["error"])[:900], "truncated_for_model": True})
     return json.dumps(
         {
             "error": (
                 "The result was too large to send. Select fewer fields, filter, "
                 "or use a smaller LIMIT."
             ),
-            "query": payload.get("query"),
+            "truncated_for_model": True,
         }
     )
+
+
+def _tool_response(name, raw_arguments, evidence, trace):
+    """Execute once and give both providers the same result and user-visible evidence."""
+    arguments = {}
+    try:
+        arguments = json.loads(raw_arguments) if isinstance(raw_arguments, str) else raw_arguments
+        if not isinstance(arguments, dict) or any(not isinstance(v, str) for v in arguments.values()):
+            raise ValueError("Expected named text arguments for the Salesforce tool.")
+        result = _call_tool(name, arguments)
+        if "error" in result:
+            trace.append(f"{name} — failed")
+            evidence.append(result)
+            return _serialize_for_model(result)
+        serialized = _serialize_for_model(_model_payload(name, result))
+    except Exception as error:
+        message = _clean_salesforce_error(error)
+        trace.append(f"{name} — failed")
+        if name == "run_salesforce_soql" and isinstance(arguments, dict):
+            query = arguments.get("query")
+            if isinstance(query, str) and query.strip():
+                evidence.append({"query": query, "error": message})
+        return _serialize_for_model({"error": message})
+
+    trace.append(_tool_label(name, arguments))
+    if name == "run_salesforce_soql":
+        shown = json.loads(serialized).get("records_shown_to_you", 0)
+        evidence.append({**result, "model_rows": shown})
+    return serialized
 
 
 # ------------------------------------------------------------
@@ -731,12 +746,18 @@ def _system_prompt() -> str:
 
 def _model_transcript(history: list[dict]) -> list[dict]:
     """Replay only the recent turns, so cost and latency stay flat over a long chat."""
-    turns = [
-        {"role": message["role"], "content": message["content"]}
-        for message in history
-        if message.get("role") in {"user", "assistant"} and message.get("content")
-    ]
-    return turns[-MAX_HISTORY_MESSAGES:]
+    turns = []
+    for message in history[-MAX_HISTORY_MESSAGES:]:
+        if message.get("role") not in {"user", "assistant"} or not message.get("content"):
+            continue
+        content = message["content"]
+        if message["role"] == "assistant":
+            last_query = next((item.get("query") for item in reversed(message.get("evidence") or [])
+                               if item.get("query") and not item.get("error")), None)
+            if last_query and len(last_query) <= 2000 and last_query not in content:
+                content += "\nPrevious successful SOQL: " + last_query
+        turns.append({"role": message["role"], "content": content})
+    return turns
 
 
 # ------------------------------------------------------------
@@ -801,17 +822,17 @@ def _gemini_response_text(response) -> str:
     """Concatenate the text parts of the first candidate (never .text: a
     function-call-only turn has no text parts)."""
     parts = []
-    for candidate in getattr(response, "candidates", None) or []:
+    for candidate in (getattr(response, "candidates", None) or [])[:1]:
         content = getattr(candidate, "content", None)
         for part in getattr(content, "parts", None) or []:
-            if getattr(part, "text", None):
+            if getattr(part, "text", None) and not getattr(part, "thought", False):
                 parts.append(part.text)
     return "".join(parts).strip()
 
 
 def _gemini_function_calls(response) -> list:
     calls = []
-    for candidate in getattr(response, "candidates", None) or []:
+    for candidate in (getattr(response, "candidates", None) or [])[:1]:
         content = getattr(candidate, "content", None)
         for part in getattr(content, "parts", None) or []:
             function_call = getattr(part, "function_call", None)
@@ -836,7 +857,7 @@ def _gemini_generate_with_retry(client, model, contents, config):
         return client.models.generate_content(model=model, contents=contents, config=config)
 
 
-def _assistant_reply_gemini(user_text: str, history: list[dict]) -> tuple[str, list[dict], list[str]]:
+def _assistant_reply_gemini(user_text: str, history: list[dict], evidence: list, trace: list) -> tuple[str, list[dict], list[str]]:
     """Same agentic loop as the OpenAI path, via `from google import genai`.
 
     Tool results ride back as function_response parts so the model can iterate
@@ -882,8 +903,6 @@ def _assistant_reply_gemini(user_text: str, history: list[dict]) -> tuple[str, l
     )
 
     contents = _gemini_contents(history, user_text)
-    evidence: list[dict] = []
-    trace: list[str] = []
 
     for round_index in range(MAX_TOOL_ROUNDS):
         final_round = round_index == MAX_TOOL_ROUNDS - 1
@@ -911,22 +930,11 @@ def _assistant_reply_gemini(user_text: str, history: list[dict]) -> tuple[str, l
         response_parts = []
         for function_call in function_calls:
             tool_name = function_call.name
-            arguments = dict(function_call.args or {})
-            try:
-                result = _call_tool(tool_name, arguments)
-                if tool_name == "run_salesforce_soql":
-                    evidence.append(result)
-                trace.append(_tool_label(tool_name, arguments))
-                payload = _model_payload(tool_name, result)
-            except Exception as error:  # surfaced to the model so it can recover
-                payload = {"error": _clean_salesforce_error(error)}
-                trace.append(f"{_tool_label(tool_name, arguments)} — failed")
-            # A JSON string inside the dict: function_response values must be
-            # JSON-serializable, and this matches what the OpenAI path sends.
+            serialized = _tool_response(tool_name, function_call.args or {}, evidence, trace)
             response_parts.append(
                 types.Part.from_function_response(
                     name=tool_name,
-                    response={"result": _serialize_for_model(payload)},
+                    response={"result": serialized},
                 )
             )
         contents.append(types.Content(role="user", parts=response_parts))
@@ -934,10 +942,10 @@ def _assistant_reply_gemini(user_text: str, history: list[dict]) -> tuple[str, l
     return ("I could not produce an answer. Please rephrase your question.", evidence, trace)
 
 
-def _assistant_reply(user_text: str, history: list[dict]) -> tuple[str, list[dict], list[str]]:
+def _assistant_reply(user_text: str, history: list[dict], evidence: list, trace: list) -> tuple[str, list[dict], list[str]]:
     provider = _llm_provider()
     if provider == "gemini":
-        return _assistant_reply_gemini(user_text, history)
+        return _assistant_reply_gemini(user_text, history, evidence, trace)
     api_key = _openai_api_key()
     if not api_key:
         raise RuntimeError(
@@ -952,8 +960,6 @@ def _assistant_reply(user_text: str, history: list[dict]) -> tuple[str, list[dic
         {"role": "user", "content": user_text},
     ]
 
-    evidence: list[dict] = []
-    trace: list[str] = []
     model = _llm_model("openai")
 
     for round_index in range(MAX_TOOL_ROUNDS):
@@ -1003,24 +1009,12 @@ def _assistant_reply(user_text: str, history: list[dict]) -> tuple[str, list[dic
 
         for tool_call in tool_calls:
             tool_name = tool_call.function.name
-            arguments: dict = {}
-            try:
-                arguments = json.loads(tool_call.function.arguments or "{}")
-                if not isinstance(arguments, dict):
-                    raise ValueError("Tool arguments must be a JSON object.")
-                result = _call_tool(tool_name, arguments)
-                if tool_name == "run_salesforce_soql":
-                    evidence.append(result)
-                trace.append(_tool_label(tool_name, arguments))
-                payload = _model_payload(tool_name, result)
-            except Exception as error:  # surfaced to the model so it can recover
-                payload = {"error": _clean_salesforce_error(error)}
-                trace.append(f"{_tool_label(tool_name, arguments)} — failed")
+            serialized = _tool_response(tool_name, tool_call.function.arguments or "{}", evidence, trace)
             messages.append(
                 {
                     "role": "tool",
                     "tool_call_id": tool_call.id,
-                    "content": _serialize_for_model(payload),
+                    "content": serialized,
                 }
             )
 
@@ -1032,12 +1026,19 @@ def _assistant_reply(user_text: str, history: list[dict]) -> tuple[str, list[dic
 # ------------------------------------------------------------
 def _render_evidence(evidence: list[dict]) -> None:
     for result in evidence or []:
+        if result.get("error"):
+            with st.expander(":material/error: Failed SOQL query"):
+                st.code(result["query"], language="sql")
+                st.error(result["error"])
+            continue
         total = result.get("total_size", result.get("returned", 0))
         with st.expander(f":material/troubleshoot: SOQL evidence — {total} record(s) matched"):
             st.code(result.get("query", ""), language="sql")
 
             records = result.get("records") or []
-            if records:
+            if result.get("count_only"):
+                st.caption(f"COUNT() returned {total}.")
+            elif records:
                 st.json(records, expanded=False)
             else:
                 st.caption("The query returned no records.")
@@ -1047,9 +1048,12 @@ def _render_evidence(evidence: list[dict]) -> None:
                     f"No LIMIT was supplied, so `LIMIT {DEFAULT_SOQL_LIMIT}` was added "
                     "automatically — the match count reflects that limit."
                 )
-            if len(records) > MAX_RECORDS_FOR_MODEL:
+            if result.get("more_pages"):
+                st.caption("Salesforce has additional result pages. Only the first page was fetched.")
+            shown = result.get("model_rows", min(len(records), MAX_RECORDS_FOR_MODEL))
+            if len(records) > shown:
                 st.caption(
-                    f"Only the first {MAX_RECORDS_FOR_MODEL} record(s) were shared with the assistant."
+                    f"{shown} of the displayed record(s) were shared with the assistant."
                 )
             if result.get("records_capped"):
                 st.caption(f"Only the first {MAX_RECORDS_STORED} record(s) are kept on this page.")
@@ -1139,8 +1143,9 @@ if user_prompt:
             st.markdown(user_prompt)
         with st.chat_message("assistant"):
             with st.spinner("Checking your Salesforce session..."):
+                evidence, trace = [], []
                 try:
-                    answer, evidence, trace = _assistant_reply(user_prompt, history)
+                    answer, evidence, trace = _assistant_reply(user_prompt, history, evidence, trace)
                     conversation.append(
                         {
                             "role": "assistant",
@@ -1155,6 +1160,8 @@ if user_prompt:
                             "role": "assistant",
                             "content": f"I could not complete that request: {_friendly_error(error)}",
                             "is_error": True,
+                            "evidence": evidence,
+                            "trace": trace,
                         }
                     )
     st.rerun()
