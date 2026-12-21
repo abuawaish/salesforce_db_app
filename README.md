@@ -116,15 +116,18 @@ Found under the `SF Chatbot` page:
 - Ask plain-English questions about the org you are currently connected to, answered with live read-only SOQL run through your own Salesforce session.
 - Ask general Salesforce questions — platform concepts, admin and developer how-to, terminology, SOQL and Apex syntax — answered directly without touching your org.
 - Ask how any SF Query Studio page works, including access modes and what each page can and cannot do.
-- Inspect every answer: an expandable "SOQL evidence" panel shows the exact query that was run, the records it returned, and whether a `LIMIT` was applied automatically.
+- Inspect every answer: an expandable "SOQL evidence" panel shows the exact query that was run, the records it returned, and whether a `LIMIT` was applied automatically. Exact counts (`SELECT COUNT()`) are labelled as counts, and when only a sample of the records was shared with the assistant — or Salesforce has further result pages — the panel says so plainly.
 - See an "Actions" trail under each answer listing the metadata lookups and queries used to build it.
+- Ask follow-ups naturally ("now only the ones created this year") — the assistant keeps the previous successful query in context instead of starting from scratch.
+- If a query fails, a "Failed SOQL query" panel shows the exact query and the real Salesforce error, and the assistant uses that error to correct itself and retry within the same answer where possible.
 
 Design constraints worth knowing:
 
 - **Read-only, always.** The assistant can only run `SELECT` queries. Statements that attempt DML (`INSERT`, `UPDATE`, `DELETE`), stacked statements, and row-locking clauses such as `FOR UPDATE` are rejected before Salesforce is contacted. This holds even in Admin mode — the assistant will explain how to make a change and point you at the SOQL Editor or Object Manager, but never performs one.
 - **Scoped to Salesforce.** Questions unrelated to Salesforce or this app are declined.
 - **Session-bound.** The conversation lives only in your browser session. It is cleared automatically when you disconnect, reconnect, or connect as a different user, so one user's questions and results are never visible to the next.
-- **Bounded reads.** A query without a `LIMIT` automatically receives `LIMIT 100`, so a broad question cannot page through an entire object.
+- **Bounded reads.** A query without an outer `LIMIT` automatically receives `LIMIT 100`, so a broad question cannot page through an entire object. Aggregate and `GROUP BY` queries are left unbounded, and a `LIMIT` inside a subquery never counts as the outer limit.
+- **Exact text, always.** Quoted values are preserved character-for-character — spaces, semicolons, and keywords inside a string literal are never rewritten or mistaken for clauses, so a filter like `Name = 'Test;  LIMIT 9 FOR VIEW'` runs exactly as written.
 - Requires an LLM API key (Gemini free tier or OpenAI) — see [AI Feature Configuration](#ai-feature-configuration).
 
 ### 9. Governor Limits
@@ -216,6 +219,7 @@ The project is organized around a main app entry point, a small set of shared ut
 - `pages/4_📦_Object_Manager.py` - Object and field management experience for creating, editing, and configuring custom metadata.
 - `pages/5_👤_Session_Info.py` - Session diagnostics page showing the active connection details and org information.
 - `pages/6_🤖_SF_Chatbot.py` - Read-only Salesforce assistant that answers questions about the connected org and about Salesforce, with SOQL evidence for every answer.
+- `chatbot_query.py` - Literal-safe SOQL preparation for the chatbot: validates read-only `SELECT` statements without touching quoted values, detects aggregates and `COUNT()`, and applies the default outer `LIMIT`.
 - `pages/7_📈_Governor_Limits.py` - Live governor-limit consumption dashboard with KPI tiles, usage bars, and 70%-of-quota warnings.
 - `pages/8_🌩️_SF_Cloud_Code.py` - Browser code workspace for Apex classes, triggers, and LWC bundles with deploy-to-org support.
 - `cloud_code.py` - Shared backend for `SF Cloud Code`: Tooling API deploys, Metadata API fallback, trigger and LWC bundle handling, and clean error translation.
