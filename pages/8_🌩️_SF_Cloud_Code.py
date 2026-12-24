@@ -462,6 +462,11 @@ def _open_apex(meta: dict) -> None:
             last_modified=fresh["last_modified"] or meta.get("last_modified", ""),
             namespace=meta.get("namespace", ""),
             api_version=fresh.get("api_version") or meta.get("api_version"),
+            last_modified_by=(
+                fresh.get("last_modified_by")
+                or meta.get("last_modified_by", "")
+            ),
+            status=fresh.get("status") or meta.get("status", ""),
         )
     st.session_state["cc_selected"] = key
 
@@ -478,6 +483,10 @@ def _open_trigger(meta: dict) -> None:
             last_modified=fresh["last_modified"] or meta.get("last_modified", ""),
             namespace=meta.get("namespace", ""),
             api_version=fresh.get("api_version") or meta.get("api_version"),
+            last_modified_by=(
+                fresh.get("last_modified_by")
+                or meta.get("last_modified_by", "")
+            ),
         )
     st.session_state["cc_selected"] = key
 
@@ -515,6 +524,10 @@ def _open_lwc_file(bundle: str, file_name: str) -> None:
             file_format=file_meta["format"],
             last_modified=fresh["last_modified"] or file_meta.get("last_modified", ""),
             namespace=meta.get("namespace", ""),
+            last_modified_by=(
+                fresh.get("last_modified_by")
+                or file_meta.get("last_modified_by", "")
+            ),
         )
     st.session_state["cc_selected"] = key
 
@@ -1187,7 +1200,61 @@ def _check_job(component, job):
             e = ws[k]
             if job["kind"] == "lwc":
                 r = files[e["file_name"]]
-                e.update(id=r["id"], bundle_id=bundle_id, server_modified=r["last_modified"])
+                e.update(
+                    id=r["id"],
+                    bundle_id=bundle_id,
+                    server_modified=r["last_modified"],
+                    server_modified_by=r.get("last_modified_by") or "",
+                )
+            if job["kind"] in ("apex", "trigger"):
+                # Header freshness: an async completion syncs the
+                # workspace like a normal deploy, so Modified by/on,
+                # status and API version refresh too. Best-effort —
+                # the deployment already succeeded, so a failed
+                # read-back must not fail the sync. A brand-new
+                # component has no Id yet: resolve it by name.
+                try:
+                    record_id = e.get("id")
+                    if not record_id:
+                        listing = (
+                            cc.list_apex_classes(sf)
+                            if job["kind"] == "apex"
+                            else cc.list_apex_triggers(sf)
+                        )
+                        found = next(
+                            (m for m in listing
+                             if m["name"].lower() == e["name"].lower()
+                             and not m.get("namespace")),
+                            None,
+                        )
+                        record_id = found["id"] if found else None
+                        if found:
+                            e["server_modified"] = found["last_modified"]
+                            e["server_modified_by"] = (
+                                found.get("last_modified_by") or ""
+                            )
+                            e["status"] = found.get("status") or e.get(
+                                "status", ""
+                            )
+                            if found.get("api_version"):
+                                e["api_version"] = found["api_version"]
+                    if record_id:
+                        e["id"] = record_id
+                        fresh = (
+                            cc.fetch_apex_body(sf, record_id)
+                            if job["kind"] == "apex"
+                            else cc.fetch_trigger_body(sf, record_id)
+                        )
+                        if fresh.get("last_modified"):
+                            e["server_modified"] = fresh["last_modified"]
+                        if fresh.get("last_modified_by"):
+                            e["server_modified_by"] = fresh["last_modified_by"]
+                        if fresh.get("status"):
+                            e["status"] = fresh["status"]
+                        if fresh.get("api_version"):
+                            e["api_version"] = fresh["api_version"]
+                except Exception:
+                    pass
             # Keep drafts edited while waiting. A subsequent preflight compares
             # against the snapshot that actually reached Salesforce.
             e.update(original=submitted, is_new=False, org_deleted=False)
@@ -1289,6 +1356,8 @@ def _deploy_component(key: str) -> None:
                     e["server_copy"] = None
                     if r.get("last_modified"):
                         e["server_modified"] = r["last_modified"]
+                    if r.get("last_modified_by"):
+                        e["server_modified_by"] = r["last_modified_by"]
             except Exception:
                 st.session_state[f"cc_feedback_{key}"] = (
                     "warning",
@@ -1356,6 +1425,8 @@ def _deploy_component(key: str) -> None:
             e["server_copy"] = None
             if result.get("last_modified"):
                 e["server_modified"] = result["last_modified"]
+            if result.get("last_modified_by"):
+                e["server_modified_by"] = result["last_modified_by"]
             # Triggers only: deploy_entry refreshes these from the server.
             if result.get("status"):
                 e["status"] = result["status"]
@@ -1394,12 +1465,15 @@ def _refetch(key: str) -> None:
         if entry["kind"] == "apex":
             fresh = cc.fetch_apex_body(sf, entry["id"])
             server_body, server_mod = fresh["body"], fresh["last_modified"]
+            server_by = fresh.get("last_modified_by") or ""
         elif entry["kind"] == "trigger":
             fresh = cc.fetch_trigger_body(sf, entry["id"])
             server_body, server_mod = fresh["body"], fresh["last_modified"]
+            server_by = fresh.get("last_modified_by") or ""
         else:
             fresh_r = cc.fetch_lwc_resource(sf, entry["id"])
             server_body, server_mod = fresh_r["source"], fresh_r["last_modified"]
+            server_by = fresh_r.get("last_modified_by") or ""
     except Exception as exc:
         if cc.is_gone_error(exc):
             # The org record was deleted outside this app (Salesforce UI,
@@ -1430,9 +1504,12 @@ def _refetch(key: str) -> None:
         # user decides whether to Save it over the new base.
         entry["original"] = entry["current"] = server_body
         entry["server_modified"] = server_mod
-        if entry["kind"] == "trigger":
-            # Adopting the server copy also adopts its status/object.
+        entry["server_modified_by"] = server_by
+        if entry["kind"] in ("apex", "trigger"):
+            # Adopting the server copy also adopts its status
+            # (and, for a trigger, its object).
             entry["status"] = fresh.get("status") or entry.get("status", "")
+        if entry["kind"] == "trigger":
             entry["sobject"] = fresh.get("sobject") or entry.get("sobject", "")
         if key not in unsaved:
             _reset_editor_widget(key)
@@ -1447,6 +1524,7 @@ def _refetch(key: str) -> None:
     # fetch exception above — still get the error banner.)
     entry["server_copy"] = server_body
     entry["server_modified_latest"] = server_mod
+    entry["server_modified_by_latest"] = server_by
     entry["conflict"] = True
     # Remount the editor on the next run so it stays visible with the
     # current draft after this rerun. Deliberately NOT a full editor
@@ -1515,13 +1593,37 @@ with editor:
             meta_bits.append(
                 '<span class="cc-pill" style="background:rgba(217,119,6,0.15);">● Unsaved edits</span>'
             )
+        if entry.get("api_version") and not entry.get("is_new"):
+            # Apex/Trigger carry their own API version (68.0 -> v68);
+            # LWC entries have none here, so they skip this bit.
+            try:
+                _api_label = f"API v{float(entry['api_version']):g}"
+            except (TypeError, ValueError):
+                _api_label = f"API v{entry['api_version']}"
+            meta_bits.append(
+                f'<span class="cc-meta">{_html.escape(_api_label)}</span>'
+            )
+        if entry["kind"] == "apex" and entry.get("status"):
+            # Same Active/Inactive visibility triggers already get —
+            # an Inactive class never runs, so it stays in the header.
+            meta_bits.append(
+                f'<span class="cc-meta">'
+                f'{_html.escape(entry["status"])}</span>'
+            )
         if entry.get("server_modified") and not entry.get("org_deleted"):
             # Suppressed for deleted entries: the timestamp belongs to a
             # record that no longer exists, so showing it would imply the
             # org copy is still there.
+            _modified_when = cc.format_server_time(entry["server_modified"])
+            _modified_by = entry.get("server_modified_by") or ""
+            if _modified_by:
+                _modified_text = (
+                    f"Modified by {_modified_by} on {_modified_when}"
+                )
+            else:
+                _modified_text = f"Modified on {_modified_when}"
             meta_bits.append(
-                f'<span class="cc-meta">server modified: '
-                f'{_html.escape(cc.format_server_time(entry["server_modified"]))}</span>'
+                f'<span class="cc-meta">{_html.escape(_modified_text)}</span>'
             )
         if status in ("M", "C"):
             meta_bits.append(f'<span class="cc-meta">saved draft: +{added} / −{removed} lines</span>')
@@ -1613,6 +1715,10 @@ with editor:
                     entry.pop("manual_merge", None)
                     entry["original"] = entry["current"] = entry["server_copy"]
                     entry["server_modified"] = entry.get("server_modified_latest", entry["server_modified"])
+                    entry["server_modified_by"] = entry.get(
+                        "server_modified_by_latest",
+                        entry.get("server_modified_by", ""),
+                    )
                     entry["server_copy"] = None
                     entry["conflict"] = False
                     _reset_editor_widget(selected)
@@ -1622,6 +1728,10 @@ with editor:
                     # Rebase: diff/deploy now measured against the latest server.
                     entry["original"] = entry["server_copy"]
                     entry["server_modified"] = entry.get("server_modified_latest", entry["server_modified"])
+                    entry["server_modified_by"] = entry.get(
+                        "server_modified_by_latest",
+                        entry.get("server_modified_by", ""),
+                    )
                     entry["server_copy"] = None
                     entry["conflict"] = False
                     _panel_rerun = True
@@ -1643,6 +1753,10 @@ with editor:
                     entry["current"] = merged
                     entry["original"] = entry["server_copy"]
                     entry["server_modified"] = entry.get("server_modified_latest", entry["server_modified"])
+                    entry["server_modified_by"] = entry.get(
+                        "server_modified_by_latest",
+                        entry.get("server_modified_by", ""),
+                    )
                     entry["server_copy"] = None
                     entry["conflict"] = False
                     _reset_editor_widget(selected)

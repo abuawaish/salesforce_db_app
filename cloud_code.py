@@ -41,28 +41,29 @@ from datetime import datetime, timedelta, timezone
 # ------------------------------------------------------------
 
 _APEX_LIST_SOQL = (
-    "SELECT Id, Name, ApiVersion, NamespacePrefix, LastModifiedDate "
-    "FROM ApexClass ORDER BY Name"
+    "SELECT Id, Name, ApiVersion, Status, NamespacePrefix, "
+    "LastModifiedDate, LastModifiedBy.Name FROM ApexClass ORDER BY Name"
 )
 
 _TRIGGER_LIST_SOQL = (
     "SELECT Id, Name, ApiVersion, Status, TableEnumOrId, NamespacePrefix, "
-    "LastModifiedDate FROM ApexTrigger ORDER BY Name"
+    "LastModifiedDate, LastModifiedBy.Name FROM ApexTrigger ORDER BY Name"
 )
 
 _LWC_LIST_SOQL = (
-    "SELECT Id, DeveloperName, MasterLabel, NamespacePrefix, LastModifiedDate "
+    "SELECT Id, DeveloperName, MasterLabel, NamespacePrefix, "
+    "LastModifiedDate, LastModifiedBy.Name "
     "FROM LightningComponentBundle ORDER BY DeveloperName"
 )
 
 _LWC_RESOURCES_SOQL = (
-    "SELECT Id, FilePath, Format, Source, LastModifiedDate "
-    "FROM LightningComponentResource "
+    "SELECT Id, FilePath, Format, Source, LastModifiedDate, "
+    "LastModifiedBy.Name FROM LightningComponentResource "
     "WHERE LightningComponentBundleId = '{bundle_id}' ORDER BY FilePath"
 )
 
 _LWC_FILES_SOQL = (
-    "SELECT Id, FilePath, Format, LastModifiedDate "
+    "SELECT Id, FilePath, Format, LastModifiedDate, LastModifiedBy.Name "
     "FROM LightningComponentResource "
     "WHERE LightningComponentBundleId = '{bundle_id}' ORDER BY FilePath"
 )
@@ -84,6 +85,37 @@ def _tooling_query_all(sf, soql: str) -> list[dict]:
     return records
 
 
+def _modified_by(rec) -> str:
+    """Display name from a LastModifiedBy.Name relationship value."""
+    by = (rec or {}).get("LastModifiedBy") or {}
+    if isinstance(by, dict):
+        return by.get("Name") or ""
+    return ""
+
+
+def _fetch_modified_by(sf, sobject: str, record_id: str) -> str:
+    """Who last modified one record, by display name.
+
+    The sobject GET used for bodies returns only LastModifiedById,
+    so the name comes from a small relationship query. Best-effort:
+    a failure here must never block opening or deploying a file —
+    the header simply falls back to the date alone.
+    """
+    try:
+        result = sf.toolingexecute(
+            "query/",
+            method="GET",
+            params={"q": (
+                "SELECT LastModifiedBy.Name "
+                f"FROM {sobject} WHERE Id = '{record_id}'"
+            )},
+        )
+        records = (result or {}).get("records") or []
+        return _modified_by(records[0]) if records else ""
+    except Exception:
+        return ""
+
+
 def list_apex_classes(sf) -> list[dict]:
     """Org Apex classes (metadata only — bodies are fetched on open)."""
     out = []
@@ -93,8 +125,10 @@ def list_apex_classes(sf) -> list[dict]:
                 "id": rec.get("Id"),
                 "name": rec.get("Name") or "",
                 "api_version": rec.get("ApiVersion"),
+                "status": rec.get("Status") or "",
                 "namespace": rec.get("NamespacePrefix") or "",
                 "last_modified": rec.get("LastModifiedDate") or "",
+                "last_modified_by": _modified_by(rec),
             }
         )
     return out
@@ -113,6 +147,7 @@ def list_apex_triggers(sf) -> list[dict]:
                 "sobject": rec.get("TableEnumOrId") or "",
                 "namespace": rec.get("NamespacePrefix") or "",
                 "last_modified": rec.get("LastModifiedDate") or "",
+                "last_modified_by": _modified_by(rec),
             }
         )
     return out
@@ -151,6 +186,7 @@ def list_lwc_bundles(sf) -> list[dict]:
                 "label": rec.get("MasterLabel") or rec.get("DeveloperName") or "",
                 "namespace": rec.get("NamespacePrefix") or "",
                 "last_modified": rec.get("LastModifiedDate") or "",
+                "last_modified_by": _modified_by(rec),
             }
         )
     return out
@@ -162,7 +198,9 @@ def fetch_apex_body(sf, class_id: str) -> dict:
     return {
         "body": (rec or {}).get("Body") or "",
         "api_version": (rec or {}).get("ApiVersion"),
+        "status": (rec or {}).get("Status") or "",
         "last_modified": (rec or {}).get("LastModifiedDate") or "",
+        "last_modified_by": _fetch_modified_by(sf, "ApexClass", class_id),
     }
 
 
@@ -175,6 +213,7 @@ def fetch_trigger_body(sf, trigger_id: str) -> dict:
         "status": (rec or {}).get("Status") or "",
         "sobject": (rec or {}).get("TableEnumOrId") or "",
         "last_modified": (rec or {}).get("LastModifiedDate") or "",
+        "last_modified_by": _fetch_modified_by(sf, "ApexTrigger", trigger_id),
     }
 
 
@@ -192,6 +231,7 @@ def fetch_lwc_resources(sf, bundle_id: str) -> list[dict]:
                 "format": rec.get("Format") or "",
                 "source": rec.get("Source") or "",
                 "last_modified": rec.get("LastModifiedDate") or "",
+                "last_modified_by": _modified_by(rec),
             }
         )
     return out
@@ -211,6 +251,7 @@ def list_lwc_files(sf, bundle_id: str) -> list[dict]:
                 "file_name": file_path.rsplit("/", 1)[-1] if file_path else "",
                 "format": rec.get("Format") or "",
                 "last_modified": rec.get("LastModifiedDate") or "",
+                "last_modified_by": _modified_by(rec),
             }
         )
     return out
@@ -224,6 +265,9 @@ def fetch_lwc_resource(sf, resource_id: str) -> dict:
     return {
         "source": (rec or {}).get("Source") or "",
         "last_modified": (rec or {}).get("LastModifiedDate") or "",
+        "last_modified_by": _fetch_modified_by(
+            sf, "LightningComponentResource", resource_id
+        ),
     }
 
 
@@ -245,7 +289,8 @@ def lwc_key(bundle: str, file_name: str) -> str:
 
 def new_apex_entry(name: str, class_id: str | None, body: str,
                    last_modified: str = "", namespace: str = "",
-                   api_version=None) -> dict:
+                   api_version=None, last_modified_by: str = "",
+                   status: str = "") -> dict:
     return {
         "kind": "apex",
         "id": class_id,
@@ -253,9 +298,11 @@ def new_apex_entry(name: str, class_id: str | None, body: str,
         "file_name": f"{name}.cls",
         "namespace": namespace,
         "api_version": api_version,
+        "status": status,
         "original": body,
         "current": body,
         "server_modified": last_modified,
+        "server_modified_by": last_modified_by,
         "is_new": class_id is None,
         "conflict": False,
         "server_copy": None,
@@ -265,7 +312,7 @@ def new_apex_entry(name: str, class_id: str | None, body: str,
 def new_trigger_entry(name: str, trigger_id: str | None, body: str,
                       sobject: str = "", status: str = "Active",
                       last_modified: str = "", namespace: str = "",
-                      api_version=None) -> dict:
+                      api_version=None, last_modified_by: str = "") -> dict:
     return {
         "kind": "trigger",
         "id": trigger_id,
@@ -278,6 +325,7 @@ def new_trigger_entry(name: str, trigger_id: str | None, body: str,
         "original": body,
         "current": body,
         "server_modified": last_modified,
+        "server_modified_by": last_modified_by,
         "is_new": trigger_id is None,
         "conflict": False,
         "server_copy": None,
@@ -286,7 +334,8 @@ def new_trigger_entry(name: str, trigger_id: str | None, body: str,
 
 def new_lwc_entry(bundle: str, bundle_id: str | None, resource_id: str | None,
                   file_name: str, source: str, file_format: str = "",
-                  last_modified: str = "", namespace: str = "") -> dict:
+                  last_modified: str = "", namespace: str = "",
+                  last_modified_by: str = "") -> dict:
     return {
         "kind": "lwc",
         "id": resource_id,
@@ -299,6 +348,7 @@ def new_lwc_entry(bundle: str, bundle_id: str | None, resource_id: str | None,
         "original": source,
         "current": source,
         "server_modified": last_modified,
+        "server_modified_by": last_modified_by,
         "is_new": resource_id is None,
         "conflict": False,
         "server_copy": None,
@@ -1625,8 +1675,13 @@ def deploy_entry(sf, entry: dict) -> dict:
                 fresh = (fetch_trigger_body(sf, new_id) if is_trigger
                          else fetch_apex_body(sf, new_id))
             else:
-                fresh = {"last_modified": ""}
-            return {"id": new_id, "last_modified": fresh["last_modified"]}
+                fresh = {"last_modified": "", "last_modified_by": ""}
+            return {
+                "id": new_id,
+                "last_modified": fresh["last_modified"],
+                "last_modified_by": fresh.get("last_modified_by") or "",
+                "status": fresh.get("status") or "",
+            }
         via = deploy_apex_body(
             sf, entry["id"], entry["current"],
             class_name=entry["name"],
@@ -1637,6 +1692,8 @@ def deploy_entry(sf, entry: dict) -> dict:
         fresh = (fetch_trigger_body(sf, entry["id"]) if is_trigger
                  else fetch_apex_body(sf, entry["id"]))
         out = {"id": entry["id"], "last_modified": fresh["last_modified"],
+               "last_modified_by": fresh.get("last_modified_by") or "",
+               "status": fresh.get("status") or "",
                "via": via}
         if is_trigger:
             # Refresh status/object from the server copy after deploy.
@@ -1664,7 +1721,18 @@ def deploy_entry(sf, entry: dict) -> dict:
                     "Source": entry["current"],
                 },
             )
-            return {"id": (result or {}).get("id"), "last_modified": ""}
+            new_id = (result or {}).get("id")
+            fresh = {}
+            if new_id:
+                try:
+                    fresh = fetch_lwc_resource(sf, new_id)
+                except Exception:
+                    fresh = {}
+            return {
+                "id": new_id,
+                "last_modified": fresh.get("last_modified") or "",
+                "last_modified_by": fresh.get("last_modified_by") or "",
+            }
         sf.toolingexecute(
             f"sobjects/LightningComponentResource/{entry['id']}",
             method="PATCH",
@@ -1689,7 +1757,17 @@ def deploy_entry(sf, entry: dict) -> dict:
                    "line": None, "column": None}]
                 + detail)
         raise ToolingDeployError(rows) from exc
-    return {"id": entry["id"], "last_modified": ""}
+    # Header freshness only: the deploy already succeeded, so a
+    # failed read-back must not turn it into a failure.
+    try:
+        fresh = fetch_lwc_resource(sf, entry["id"])
+    except Exception:
+        fresh = {}
+    return {
+        "id": entry["id"],
+        "last_modified": fresh.get("last_modified") or "",
+        "last_modified_by": fresh.get("last_modified_by") or "",
+    }
 
 
 def lwc_bundle_metadata(meta_xml: str, api_version_fallback: str = "59.0") -> dict:
